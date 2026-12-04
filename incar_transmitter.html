@@ -1,7 +1,3 @@
-
-incar_transmitter.html
-
-100%
 <!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -99,6 +95,7 @@ incar_transmitter.html
   </div>
 
   <script>
+    // BLE Nordic UART Service (Tab5 M5-38RACING-TELEM と共通)
     const NUS_SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
     const NUS_RX_CHAR_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
     const NUS_TX_CHAR_UUID = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
@@ -124,6 +121,9 @@ incar_transmitter.html
       mobara:    { name: 'MOBARA',    lat: 35.43075, lon: 140.25180, radiusM: 22, minLapSec: 38, lengthM: 1170 },
       honjo:     { name: 'HONJO',     lat: 36.20390, lon: 139.13170, radiusM: 22, minLapSec: 36, lengthM: 1112 }
     };
+
+    // Tab5 数値コース番号(0..3)→文字列コード変換マップ
+    const TAB5_TRK_INDEX_MAP = ['SODEGAURA', 'TC2000', 'FSW', 'NIKKO'];
 
     let localStream = null;
     let videoDevices = [];
@@ -169,8 +169,10 @@ incar_transmitter.html
     };
 
     let latestTelemetry = {
-      spd: 0, rpm: 0, gear: 1, thr: 0, brk: 0, gx: 0, gy: 0, steer: 0,
-      wtemp: 85, fuel: 0, trk: undefined, lap: 1, distM: 0, lapTime: 0, lastLap: 0, lat: undefined, lon: undefined
+      spd: 0, rpm: 0, gear: 0, thr: 0, brk: 0, gx: 0, gy: 0, steer: 0,
+      wtemp: 85, fuel: 0, volts: 14.2, amb: 18, lb: 0, wb: 0,
+      trk: undefined, lap: 1, distM: 0, lapTime: 0, lastLap: 0,
+      lat: undefined, lon: undefined
     };
 
     function logMsg(msg) {
@@ -200,6 +202,19 @@ incar_transmitter.html
                 Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
                 Math.sin(dLon / 2) * Math.sin(dLon / 2);
       return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function normalizeTrkCode(rawTrk) {
+      if (typeof rawTrk === 'number' && rawTrk >= 0 && rawTrk < TAB5_TRK_INDEX_MAP.length) {
+        return TAB5_TRK_INDEX_MAP[rawTrk];
+      }
+      if (typeof rawTrk === 'string' && rawTrk.trim()) {
+        const up = rawTrk.trim().toUpperCase();
+        if (up === 'FUJI') return 'FSW';
+        if (up === 'TSUKUBA') return 'TC2000';
+        return up;
+      }
+      return undefined;
     }
 
     function initPhoneGpsTracker() {
@@ -400,36 +415,41 @@ incar_transmitter.html
       }
     }
 
+    // Tab5 BLE JSON 受信＆スマホGPS補完（volts / amb / lb / wb / trk 完全リレー対応）
     function onBleDataReceived(e) {
       const chunk = new TextDecoder().decode(e.target.value);
       bleRxBuffer += chunk;
-      let lines = bleRxBuffer.split('\n');
+      const lines = bleRxBuffer.split('\n');
       bleRxBuffer = lines.pop();
-      for (let line of lines) {
+      for (const line of lines) {
         if (!line.trim()) continue;
         try {
           const d = JSON.parse(line);
-          if (typeof d.distM === 'number' && typeof d.lapTime === 'number') {
-            hasSoloTimingStream = true;
-          }
+          const hasTiming = (typeof d.distM === 'number' && typeof d.lapTime === 'number');
+          hasSoloTimingStream = hasTiming;
+
           latestTelemetry = {
-            spd: d.spd ?? 0,
-            rpm: d.rpm ?? 0,
-            gear: d.gear ?? 1,
-            thr: d.thr ?? 0,
-            brk: d.brk ?? 0,
-            gx: d.gx ?? 0,
-            gy: d.gy ?? 0,
-            steer: d.steer ?? 0,
-            wtemp: d.wtemp ?? 85,
-            fuel: d.fuel ?? 0,
-            trk: d.trk ?? undefined,
-            lap: d.lap ?? phoneGpsState.lap,
-            distM: d.distM ?? phoneGpsState.distM,
-            lapTime: d.lapTime ?? phoneGpsState.lapTime,
-            lastLap: d.lastLap ?? phoneGpsState.lastLap,
-            lat: (d.lat && Math.abs(d.lat) > 20) ? d.lat : phoneGpsState.lat,
-            lon: (d.lon && Math.abs(d.lon) > 20) ? d.lon : phoneGpsState.lon
+            spd:     d.spd   ?? 0,
+            rpm:     d.rpm   ?? 0,
+            gear:    (d.gear !== undefined) ? d.gear : 0,
+            thr:     d.thr   ?? 0,
+            brk:     d.brk   ?? 0,
+            gx:      d.gx    ?? 0, // 前後G (LON G)
+            gy:      d.gy    ?? 0, // 横G   (LAT G)
+            steer:   d.steer ?? 0,
+            wtemp:   d.wtemp ?? 85,
+            fuel:    d.fuel  ?? 0,
+            volts:   (typeof d.volts === 'number') ? d.volts : latestTelemetry.volts,
+            amb:     (typeof d.amb   === 'number') ? d.amb   : latestTelemetry.amb,
+            lb:      (typeof d.lb    === 'number') ? d.lb    : 0,
+            wb:      (typeof d.wb    === 'number') ? d.wb    : 0,
+            trk:     normalizeTrkCode(d.trk),
+            lap:     (typeof d.lap     === 'number') ? d.lap     : (phoneGpsState.active ? phoneGpsState.lap     : undefined),
+            distM:   (typeof d.distM   === 'number') ? d.distM   : (phoneGpsState.active ? phoneGpsState.distM   : undefined),
+            lapTime: (typeof d.lapTime === 'number') ? d.lapTime : (phoneGpsState.active ? phoneGpsState.lapTime : undefined),
+            lastLap: (typeof d.lastLap === 'number') ? d.lastLap : (phoneGpsState.active ? phoneGpsState.lastLap : undefined),
+            lat:     (typeof d.lat === 'number' && Math.abs(d.lat) > 20) ? d.lat : phoneGpsState.lat,
+            lon:     (typeof d.lon === 'number' && Math.abs(d.lon) > 20) ? d.lon : phoneGpsState.lon
           };
         } catch (err) {}
       }
@@ -474,6 +494,7 @@ incar_transmitter.html
 
     function onBleDisconnected() {
       bleConnected = false;
+      hasSoloTimingStream = false;
       bleRxBuffer = '';
       bleRxChar = null;
       if (bleTxChar) {
@@ -719,6 +740,7 @@ incar_transmitter.html
           const thrZone = brkZone === 0 ? Math.min(100, Math.max(0, Math.round((wave + 0.3) * 90))) : 0;
           const spd = Math.round(135 + wave * 65);
           latestTelemetry = {
+            ...latestTelemetry,
             spd: spd,
             rpm: Math.round(3800 + (spd % 45) * 80),
             gear: spd > 175 ? 5 : spd > 135 ? 4 : spd > 95 ? 3 : 2,
@@ -727,6 +749,8 @@ incar_transmitter.html
             gx: Number((brkZone > 0 ? -brkZone * 0.012 : thrZone * 0.004).toFixed(2)),
             gy: Number((Math.cos(demoPhase * 0.8) * 1.15).toFixed(2)),
             steer: Math.round(Math.cos(demoPhase * 0.8) * 95),
+            volts: 13.8,
+            amb: 18.0,
             lat: phoneGpsState.lat,
             lon: phoneGpsState.lon
           };
@@ -736,16 +760,16 @@ incar_transmitter.html
             ...latestTelemetry,
             spd: phoneGpsState.active ? Math.round(phoneGpsState.spdKmh || 0) : 0,
             rpm: 0,
-            gear: 1,
+            gear: 0,
             thr: 0,
             brk: 0,
             gx: 0,
             gy: 0,
             steer: 0,
-            lap: phoneGpsState.lap,
-            distM: phoneGpsState.distM,
-            lapTime: phoneGpsState.lapTime,
-            lastLap: phoneGpsState.lastLap,
+            lap: phoneGpsState.active ? phoneGpsState.lap : undefined,
+            distM: phoneGpsState.active ? phoneGpsState.distM : undefined,
+            lapTime: phoneGpsState.active ? phoneGpsState.lapTime : undefined,
+            lastLap: phoneGpsState.active ? phoneGpsState.lastLap : undefined,
             lat: phoneGpsState.lat,
             lon: phoneGpsState.lon
           };
