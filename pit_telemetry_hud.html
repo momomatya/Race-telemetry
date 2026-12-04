@@ -1074,6 +1074,50 @@
     let reconnectTimer = null;
     let lastDataReceivedMs = 0;
     let lastVideoReqMs = 0;
+    let isCanvasWsBlocked = false;
+
+    // Canvas プレビュー等のサンドボックスによる WebSocket 制限エラー判定
+    function isWsSecurityError(err) {
+      if (!err) return false;
+      const name = String(err.name || '');
+      const msg  = String(err.message || err || '');
+      return name === 'SecurityError' || /not allowed in Canvas|WebSocket.*not allowed|SecurityError/i.test(msg);
+    }
+
+    function detectCanvasWsRestriction() {
+      if (typeof window.WebSocket !== 'function') return true;
+      try {
+        const src = Function.prototype.toString.call(window.WebSocket);
+        if (/not allowed in Canvas|Canvas/i.test(src)) return true;
+      } catch (e) {}
+      return false;
+    }
+
+    function enterPreviewOfflineMode(detail = '') {
+      isCanvasWsBlocked = true;
+      clearReconnectTimer();
+      isCarLinked = false;
+      if (dataConn) {
+        try { dataConn.close(); } catch (e) {}
+        dataConn = null;
+      }
+      if (peer) {
+        try { peer.destroy(); } catch (e) {}
+        peer = null;
+      }
+      btnConnectCar.textContent = 'PREVIEW (WS制限)';
+      btnConnectCar.className = 'px-2.5 py-0.5 bg-slate-700 hover:bg-slate-600 text-amber-300 font-extrabold text-[11px] rounded tracking-wider border border-amber-400/40';
+      document.getElementById('soloSyncBadge').textContent = 'PREVIEW: DEMO可';
+      document.getElementById('soloSyncBadge').className = 'mono text-amber-300 font-bold';
+      if (detail) console.info('[Preview Mode]', detail);
+    }
+
+    window.addEventListener('unhandledrejection', (event) => {
+      if (isWsSecurityError(event.reason)) {
+        event.preventDefault();
+        enterPreviewOfflineMode(event.reason && event.reason.message ? event.reason.message : String(event.reason));
+      }
+    });
 
     let isRecording = false;
     let mediaRecorder = null;
@@ -1217,6 +1261,7 @@
     }
 
     function scheduleAutoReconnect(delayMs = 3000) {
+      if (isCanvasWsBlocked) return;
       if (reconnectTimer) return;
       isCarLinked = false;
       btnConnectCar.textContent = 'RETRYING...';
@@ -1230,6 +1275,11 @@
     function connectToCar(isAutoRetry = false) {
       const room = inputRoomCode.value.trim().toUpperCase();
       if (!room) return;
+
+      if (typeof Peer === 'undefined' || isCanvasWsBlocked || detectCanvasWsRestriction()) {
+        enterPreviewOfflineMode('PeerJS WebSocket is restricted in preview environment');
+        return;
+      }
 
       clearReconnectTimer();
       isCarLinked = false;
@@ -1248,7 +1298,14 @@
       btnConnectCar.textContent = isAutoRetry ? 'RETRYING...' : 'AUTO WAIT...';
       btnConnectCar.className = 'px-2.5 py-0.5 bg-amber-600 text-white font-extrabold text-[11px] rounded tracking-wider shadow animate-pulse';
 
-      peer = new Peer(pitPeerId, PEER_CONFIG);
+      try {
+        peer = new Peer(pitPeerId, PEER_CONFIG);
+      } catch (err) {
+        if (isWsSecurityError(err)) {
+          enterPreviewOfflineMode(err.message);
+        }
+        return;
+      }
 
       peer.on('open', () => {
         dataConn = peer.connect(targetCarPeerId, { reliable: false });
@@ -1319,15 +1376,21 @@
       });
 
       peer.on('disconnected', () => {
+        if (isCanvasWsBlocked) return;
         scheduleAutoReconnect(3000);
       });
 
-      peer.on('error', () => {
+      peer.on('error', (err) => {
+        if (isWsSecurityError(err)) {
+          enterPreviewOfflineMode(err.message || String(err));
+          return;
+        }
         scheduleAutoReconnect(3000);
       });
     }
 
     btnConnectCar.addEventListener('click', () => {
+      isCanvasWsBlocked = false;
       connectToCar(false);
     });
 
@@ -2494,7 +2557,13 @@
 
     // ページを開いたら自動で車両(ND-27)へ接続開始
     window.addEventListener('load', () => {
-      connectToCar(false);
+      try {
+        connectToCar(false);
+      } catch (err) {
+        if (isWsSecurityError(err)) {
+          enterPreviewOfflineMode(err.message);
+        }
+      }
     });
 
     animate();
