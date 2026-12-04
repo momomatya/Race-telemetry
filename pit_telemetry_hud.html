@@ -1,7 +1,3 @@
-
-pit_telemetry_hud.html
-
-100%
 <!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -189,7 +185,7 @@ pit_telemetry_hud.html
           </div>
           <div class="text-right leading-none">
             <div class="text-[calc(0.45rem*var(--ui-scale))] font-bold text-slate-400">GEAR</div>
-            <span id="hudGear" class="text-[calc(1.75rem*var(--ui-scale))] font-black oswald text-amber-400 leading-none">1</span>
+            <span id="hudGear" class="text-[calc(1.75rem*var(--ui-scale))] font-black oswald text-emerald-400 leading-none">N</span>
           </div>
         </div>
 
@@ -351,7 +347,7 @@ pit_telemetry_hud.html
             <span class="text-[12px] font-bold text-slate-300">STREET HUD & VEHICLE VITALS</span>
           </div>
           <div class="flex items-center gap-3 text-[11px] mono text-slate-400">
-            <span>TEMP: <span id="drvAmbient" class="text-white font-bold">25°C</span></span>
+            <span>TEMP: <span id="drvAmbient" class="text-white font-bold">18°C</span></span>
             <span>|</span>
             <span id="drvStatus" class="text-emerald-400 font-extrabold">● SYSTEM OK</span>
           </div>
@@ -408,7 +404,7 @@ pit_telemetry_hud.html
                 <span class="text-[12px] text-slate-400 font-extrabold block">KM/H</span>
               </div>
               <div class="text-center leading-none mt-1">
-                <span id="drvGear" class="text-[34px] font-black text-white leading-none">1</span>
+                <span id="drvGear" class="text-[34px] font-black text-emerald-400 leading-none">N</span>
                 <span class="text-[9px] text-cyan-400 font-bold block tracking-widest mt-0.5">DRIVE</span>
               </div>
               <div class="absolute bottom-6 font-bold mono text-[10px] text-slate-400">
@@ -692,6 +688,37 @@ pit_telemetry_hud.html
       }
     };
 
+    // ギア表示整形（Tab5規格: 0=N, 1..6=1..6, 7/-1=R）
+    function formatGear(g) {
+      if (g === 0 || g === '0' || g === 'N') return 'N';
+      if (g === 7 || g === '7' || g === -1 || g === 'R') return 'R';
+      return String(g ?? 'N');
+    }
+
+    function getGearColorHex(g, normalHex) {
+      const s = formatGear(g);
+      if (s === 'N') return '#34d399'; // emerald-400
+      if (s === 'R') return '#f43f5e'; // rose-500
+      return normalHex;
+    }
+
+    // Tab5 のコース識別子（数値 0..3 / 文字列 FUJI, FSW, TSUKUBA, TC2000 等）を CIRCUIT_DB キーへ変換
+    function resolveCourseKeyFromTrk(rawTrk) {
+      if (rawTrk === undefined || rawTrk === null) return null;
+      const idxMap = ['sodegaura', 'tsukuba', 'fsw', 'nikko'];
+      if (typeof rawTrk === 'number' && rawTrk >= 0 && rawTrk < idxMap.length) {
+        return idxMap[rawTrk];
+      }
+      const s = String(rawTrk).trim().toUpperCase();
+      if (!s) return null;
+      if (s === 'FUJI' || s === 'FSW') return 'fsw';
+      if (s === 'TSUKUBA' || s === 'TC2000') return 'tsukuba';
+      if (s === 'SODEGAURA') return 'sodegaura';
+      if (s === 'NIKKO') return 'nikko';
+      const found = Object.entries(CIRCUIT_DB).find(([k, c]) => c.short === s || k.toUpperCase() === s);
+      return found ? found[0] : null;
+    }
+
     let currentCourseKey = 'fsw';
     let courseConfig = {
       name: CIRCUIT_DB.fsw.name,
@@ -737,7 +764,8 @@ pit_telemetry_hud.html
 
     async function pickSaveDirectory() {
       if (!window.showDirectoryPicker) {
-        alert('このブラウザはフォルダ直接指定に対応していません（Chrome / Edge推奨）。標準のダウンロードフォルダに保存されます。');
+        document.getElementById('saveDirStatus').textContent =
+          '⚠ このブラウザはフォルダ直接指定非対応です（Chrome / Edge推奨）。標準のダウンロードフォルダへ保存されます。';
         return;
       }
       try {
@@ -948,7 +976,7 @@ pit_telemetry_hud.html
             }
           }
         } catch (err) {
-          alert('ログの読み込みに失敗しました: ' + err.message);
+          document.getElementById('refLogStatus').textContent = `⚠ ログ読込失敗: ${err.message}`;
           return;
         }
 
@@ -1054,9 +1082,9 @@ pit_telemetry_hud.html
     let recStartTime = 0;
 
     let telem = {
-      spd: 0, rpm: 0, gear: 1, thr: 0, brk: 0, clt: 0, gx: 0, gy: 0, steer: 0,
+      spd: 0, rpm: 0, gear: 0, thr: 0, brk: 0, clt: 0, gx: 0, gy: 0, steer: 0,
       lap: undefined, distM: undefined, lapTime: undefined, lastLap: undefined, lat: undefined, lon: undefined,
-      water: 88, fuel: 74, volts: 14.2, trk: undefined
+      water: 88, fuel: 74, volts: 14.2, amb: 18, lb: 0, wb: 0, trk: undefined
     };
 
     let driveModeActive = false;
@@ -1141,7 +1169,7 @@ pit_telemetry_hud.html
       } else {
         isAutoSim = false;
         document.getElementById('chkAutoSim').checked = false;
-        telem = { ...telem, spd: 0, rpm: 0, gear: 1, thr: 0, brk: 0, clt: 0, gx: 0, gy: 0, steer: 0, water: 88, fuel: 74, volts: 14.2 };
+        telem = { ...telem, spd: 0, rpm: 0, gear: 0, thr: 0, brk: 0, clt: 0, gx: 0, gy: 0, steer: 0, water: 88, fuel: 74, volts: 14.2, amb: 18 };
         btnSimPitStop.textContent = '🚀 テスト走行開始 (自動録画テスト)';
         btnSimPitStop.className = 'w-full py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold rounded shadow';
       }
@@ -1225,7 +1253,6 @@ pit_telemetry_hud.html
       peer.on('open', () => {
         dataConn = peer.connect(targetCarPeerId, { reliable: false });
 
-        // 5秒以内に開かなければリトライ
         const openTimeout = setTimeout(() => {
           if (!isCarLinked) {
             scheduleAutoReconnect(3000);
@@ -1250,14 +1277,14 @@ pit_telemetry_hud.html
           if (data && typeof data.spd !== 'undefined' && !isReviewMode) {
             telem = { ...telem, ...data };
 
-            // Tab5側でサーキットが切り替わったらPC側も自動同期
-            if (data.trk && data.trk !== window._lastSyncedTrk) {
-              const matchedEntry = Object.entries(CIRCUIT_DB).find(([k, c]) => c.short === data.trk);
-              if (matchedEntry) {
+            // Tab5側でサーキットが切り替わったらPC側も自動同期（数値0..3・文字列両対応）
+            if (data.trk !== undefined && data.trk !== null && data.trk !== window._lastSyncedTrk) {
+              const matchedKey = resolveCourseKeyFromTrk(data.trk);
+              if (matchedKey) {
                 window._lastSyncedTrk = data.trk;
                 window._autoCourseDetected = true;
-                if (matchedEntry[0] !== currentCourseKey) {
-                  applyCourseSelection(matchedEntry[0]);
+                if (matchedKey !== currentCourseKey) {
+                  applyCourseSelection(matchedKey);
                 }
               }
             }
@@ -1309,14 +1336,12 @@ pit_telemetry_hud.html
       if (isCarLinked && dataConn && dataConn.open) {
         sendPitStatusToCar();
 
-        // 5秒以上データが途絶えたらリロードなしで自動再接続
         if (lastDataReceivedMs > 0 && (Date.now() - lastDataReceivedMs > 5000)) {
           console.warn('データ途絶を検知: 自動再接続を開始します');
           scheduleAutoReconnect(1500);
           return;
         }
 
-        // 映像が来ていない・止まっている場合は4秒おきに映像再要求
         const hasVideo = liveStream && liveStream.active && remoteVideo.readyState >= 2;
         if (!hasVideo && !isReviewMode && (Date.now() - lastVideoReqMs > 4000)) {
           lastVideoReqMs = Date.now();
@@ -1388,7 +1413,7 @@ pit_telemetry_hud.html
 
         const csvHeader = 'Time_s,Speed_kmh,RPM,Gear,Throttle_pct,Brake_pct,Delta_s,LonG,LatG,Steer_deg,LapDist_m,Sector,Lap\n';
         const csvRows = recordedTelemetryLog.map(r =>
-          `${(r.offsetMs / 1000).toFixed(3)},${r.spd},${r.rpm},${r.gear},${r.thr},${r.brk},${(r.delta || 0).toFixed(3)},${r.gx},${r.gy},${r.steer},${Math.round(r.distM || 0)},${r.sector || 1},${r.lapNum || 1}`
+          `${(r.offsetMs / 1000).toFixed(3)},${r.spd},${r.rpm},${formatGear(r.gear)},${r.thr},${r.brk},${(r.delta || 0).toFixed(3)},${r.gx},${r.gy},${r.steer},${Math.round(r.distM || 0)},${r.sector || 1},${r.lapNum || 1}`
         ).join('\n');
         const csvBlob = new Blob([csvHeader + csvRows], { type: 'text/csv' });
         await saveBlobToTarget(csvBlob, `ND27_${courseConfig.short}_LOG_${stamp}.csv`);
@@ -1400,7 +1425,7 @@ pit_telemetry_hud.html
       isRecording = true;
       btnRec.textContent = '⏹ STOP REC';
       btnRec.className = 'px-2.5 py-0.5 bg-rose-500 animate-pulse text-white font-extrabold text-[11px] rounded tracking-wider border border-white shadow';
-      sendPitStatusToCar(); // 即座にTab5のRECランプを赤に点灯
+      sendPitStatusToCar();
     }
 
     function stopSessionRecording() {
@@ -1414,7 +1439,7 @@ pit_telemetry_hud.html
       btnRec.textContent = '⏺ REC';
       btnRec.className = 'px-2.5 py-0.5 bg-rose-700 hover:bg-rose-600 text-white font-extrabold text-[11px] rounded tracking-wider border border-rose-400/40 shadow';
       document.getElementById('recTimerBadge').textContent = '1080p READY';
-      sendPitStatusToCar(); // 即座にTab5のランプをALL OK（緑）に戻す
+      sendPitStatusToCar();
     }
 
     function evaluateAutoRecording(nowMs) {
@@ -1928,6 +1953,12 @@ pit_telemetry_hud.html
         compCtx.font = `bold ${Math.round(bDrv.h * 0.028)}px "Barlow Condensed", sans-serif`;
         compCtx.fillText('STREET HUD & VEHICLE VITALS', bDrv.x + bDrv.w * 0.19, bDrv.y + bDrv.h * 0.045);
 
+        compCtx.textAlign = 'right';
+        compCtx.fillStyle = '#e2e8f0';
+        compCtx.font = `bold ${Math.round(bDrv.h * 0.026)}px "JetBrains Mono", monospace`;
+        compCtx.fillText(`TEMP: ${Math.round(telem.amb)}°C`, bDrv.x + bDrv.w - 22, bDrv.y + bDrv.h * 0.045);
+        compCtx.textAlign = 'left';
+
         const xLeft = bDrv.x + 20;
         const wLeft = bDrv.w * 0.24;
         const hCard = bDrv.h * 0.82;
@@ -1948,7 +1979,7 @@ pit_telemetry_hud.html
         compCtx.fillStyle = '#1e293b';
         compCtx.fillRect(xLeft + 14, yTop + 45, wLeft - 28, 12);
         compCtx.fillStyle = '#ffffff';
-        compCtx.fillRect(xLeft + 14, yTop + 45, (wLeft - 28) * (telem.water / 130), 12);
+        compCtx.fillRect(xLeft + 14, yTop + 45, (wLeft - 28) * Math.min(1, Math.max(0, telem.water / 130)), 12);
 
         compCtx.fillStyle = '#94a3b8';
         compCtx.font = `bold ${Math.round(bDrv.h * 0.024)}px "Barlow Condensed", sans-serif`;
@@ -1960,7 +1991,7 @@ pit_telemetry_hud.html
         compCtx.fillStyle = '#1e293b';
         compCtx.fillRect(xLeft + 14, yTop + 112, wLeft - 28, 12);
         compCtx.fillStyle = '#ffffff';
-        compCtx.fillRect(xLeft + 14, yTop + 112, (wLeft - 28) * (telem.fuel / 100), 12);
+        compCtx.fillRect(xLeft + 14, yTop + 112, (wLeft - 28) * Math.min(1, Math.max(0, telem.fuel / 100)), 12);
 
         compCtx.fillStyle = '#94a3b8';
         compCtx.font = `bold ${Math.round(bDrv.h * 0.024)}px "Barlow Condensed", sans-serif`;
@@ -2001,9 +2032,9 @@ pit_telemetry_hud.html
         compCtx.font = `bold ${Math.round(bDrv.h * 0.024)}px "Barlow Condensed", sans-serif`;
         compCtx.fillText('KM/H', cx, cy + 18);
 
-        compCtx.fillStyle = '#ffffff';
+        compCtx.fillStyle = getGearColorHex(telem.gear, '#ffffff');
         compCtx.font = `900 ${Math.round(bDrv.h * 0.07)}px "Oswald", sans-serif`;
-        compCtx.fillText(String(telem.gear), cx, cy + 62);
+        compCtx.fillText(formatGear(telem.gear), cx, cy + 62);
 
         compCtx.fillStyle = '#22d3ee';
         compCtx.font = `bold ${Math.round(bDrv.h * 0.02)}px "Barlow Condensed", sans-serif`;
@@ -2081,9 +2112,9 @@ pit_telemetry_hud.html
         compCtx.fillStyle = '#94a3b8';
         compCtx.font = `bold ${Math.round(bSpd.h * 0.10)}px "Barlow Condensed", sans-serif`;
         compCtx.fillText('GEAR', bSpd.x + bSpd.w - 12, bSpd.y + bSpd.h * 0.50);
-        compCtx.fillStyle = '#fbbf24';
+        compCtx.fillStyle = getGearColorHex(telem.gear, '#fbbf24');
         compCtx.font = `900 ${Math.round(bSpd.h * 0.38)}px "Oswald", sans-serif`;
-        compCtx.fillText(String(telem.gear), bSpd.x + bSpd.w - 12, bSpd.y + bSpd.h * 0.88);
+        compCtx.fillText(formatGear(telem.gear), bSpd.x + bSpd.w - 12, bSpd.y + bSpd.h * 0.88);
         compCtx.textAlign = 'left';
 
         compCtx.fillStyle = '#cbd5e1';
@@ -2248,12 +2279,14 @@ pit_telemetry_hud.html
             steer: Number((Math.cos(simPhase * 0.7) * 15).toFixed(1)),
             water: Math.round(88 + Math.sin(simPhase * 0.1) * 2),
             fuel: Math.max(5, Math.round(74 - (tripOM / 4000))),
-            volts: Number((13.8 + Math.sin(simPhase * 0.3) * 0.4).toFixed(1))
+            volts: Number((13.8 + Math.sin(simPhase * 0.3) * 0.4).toFixed(1)),
+            amb: 18
           };
         } else {
           telem.water = telem.wtemp ?? telem.water ?? 88;
-          telem.fuel = telem.fuel ?? 74;
+          telem.fuel  = telem.fuel  ?? 74;
           telem.volts = telem.volts ?? 14.2;
+          telem.amb   = telem.amb   ?? 18;
         }
 
         updateLapAndSectorTiming(nowMs);
@@ -2293,7 +2326,11 @@ pit_telemetry_hud.html
       }
 
       document.getElementById('hudSpeed').textContent = Math.round(telem.spd);
-      document.getElementById('hudGear').textContent = telem.gear;
+      const gearText = formatGear(telem.gear);
+      const hudGearEl = document.getElementById('hudGear');
+      hudGearEl.textContent = gearText;
+      hudGearEl.style.color = getGearColorHex(telem.gear, '#fbbf24');
+
       document.getElementById('hudRpm').textContent = Math.round(telem.rpm).toLocaleString();
       document.getElementById('hudSteer').textContent = `${telem.steer}°`;
       document.getElementById('hudRpmBar').style.width = Math.min(100, (telem.rpm / 7500) * 100) + '%';
@@ -2316,17 +2353,20 @@ pit_telemetry_hud.html
 
       if (driveModeActive) {
         document.getElementById('drvSpeed').textContent = Math.round(telem.spd);
-        document.getElementById('drvGear').textContent = telem.gear;
+        const drvGearEl = document.getElementById('drvGear');
+        drvGearEl.textContent = gearText;
+        drvGearEl.style.color = getGearColorHex(telem.gear, '#ffffff');
         document.getElementById('drvRpm').textContent = Math.round(telem.rpm).toLocaleString();
+        document.getElementById('drvAmbient').textContent = `${Math.round(telem.amb)}°C`;
         
         const offset = 552.92 - (Math.min(8000, telem.rpm) / 8000) * 410;
         document.getElementById('svgTachoBar').setAttribute('stroke-dashoffset', offset);
 
         document.getElementById('drvWaterText').textContent = `${Math.round(telem.water)}°C`;
-        document.getElementById('drvWaterBar').style.width = `${Math.min(100, (telem.water / 130) * 100)}%`;
+        document.getElementById('drvWaterBar').style.width = `${Math.min(100, Math.max(0, (telem.water / 130) * 100))}%`;
         
         document.getElementById('drvFuelText').textContent = `${Math.round(telem.fuel)}%`;
-        document.getElementById('drvFuelBar').style.width = `${telem.fuel}%`;
+        document.getElementById('drvFuelBar').style.width = `${Math.min(100, Math.max(0, telem.fuel))}%`;
         const resAlert = document.getElementById('drvFuelReserve');
         if (telem.fuel <= 15) {
           resAlert.classList.remove('hidden');
@@ -2341,7 +2381,7 @@ pit_telemetry_hud.html
         document.getElementById('drvClockSub').textContent = ampmString;
 
         document.getElementById('drvVoltage').textContent = `${telem.volts.toFixed(1)}V`;
-        document.getElementById('drvVoltsBar').style.width = `${Math.min(100, ((telem.volts - 10) / 5) * 100)}%`;
+        document.getElementById('drvVoltsBar').style.width = `${Math.min(100, Math.max(0, ((telem.volts - 10) / 5) * 100))}%`;
 
         document.getElementById('drvGLat').textContent = `${telem.gy.toFixed(2)}G`;
         document.getElementById('drvGLon').textContent = `${telem.gx.toFixed(2)}G`;
