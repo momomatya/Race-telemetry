@@ -333,6 +333,31 @@
 
         <div class="resize-handle">⤡</div>
       </div>
+
+      <!-- 7. 中央：直前コーナー 進入最高速 / ボトムスピード表示 -->
+      <div id="cornerSpeedBanner"
+           class="absolute left-1/2 top-[42%] -translate-x-1/2 -translate-y-1/2 pointer-events-none opacity-0 transition-opacity duration-300 z-30">
+        <div class="bg-slate-950/88 backdrop-blur-md border border-cyan-400/50 rounded px-5 py-2.5 shadow-[0_8px_30px_rgba(0,0,0,0.8)] text-center">
+          <div class="text-[11px] font-extrabold tracking-[0.2em] text-cyan-300 mb-1">CORNER EXIT SPEED</div>
+          <div class="flex items-center justify-center gap-4 leading-none">
+            <div>
+              <div class="text-[10px] font-bold text-slate-400">ENTRY MAX</div>
+              <div class="flex items-baseline justify-center gap-0.5">
+                <span id="cornerEntryMax" class="text-4xl font-black italic oswald text-white">0</span>
+                <span class="text-[11px] font-bold text-slate-400">km/h</span>
+              </div>
+            </div>
+            <div class="text-2xl font-black text-cyan-400">▶</div>
+            <div>
+              <div class="text-[10px] font-bold text-amber-300">BOTTOM MIN</div>
+              <div class="flex items-baseline justify-center gap-0.5">
+                <span id="cornerApexMin" class="text-4xl font-black italic oswald text-amber-400">0</span>
+                <span class="text-[11px] font-bold text-slate-400">km/h</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- ドライブ専用HUD（🚘 P4: DRIVE 選択時に表示） -->
@@ -1264,6 +1289,12 @@
       if (isCanvasWsBlocked) return;
       if (reconnectTimer) return;
       isCarLinked = false;
+      if (!isAutoSim) {
+        telem.spd = 0;
+        telem.rpm = 0;
+        telem.thr = 0;
+        telem.brk = 0;
+      }
       btnConnectCar.textContent = 'RETRYING...';
       btnConnectCar.className = 'px-2.5 py-0.5 bg-amber-600 text-white font-extrabold text-[11px] rounded tracking-wider shadow animate-pulse';
       reconnectTimer = setTimeout(() => {
@@ -1536,19 +1567,128 @@
           }
         }
       } else {
-        if (telem.spd < stopSpd) {
+        const isLinkLost = !isAutoSim && !isSimTrackOutTest &&
+          (!isCarLinked || (lastDataReceivedMs > 0 && (Date.now() - lastDataReceivedMs > 3000)));
+
+        if (telem.spd < stopSpd || isLinkLost) {
           if (belowSpeedSince === null) {
             belowSpeedSince = nowMs;
           } else {
             const held = nowMs - belowSpeedSince;
             const remain = Math.max(0, (stopHoldMs - held) / 1000);
-            document.getElementById('recTimerBadge').textContent = `⏳ AUTO-STOP ${remain.toFixed(1)}s`;
+            document.getElementById('recTimerBadge').textContent = isLinkLost
+              ? `📡 LINK LOST ${remain.toFixed(1)}s`
+              : `⏳ AUTO-STOP ${remain.toFixed(1)}s`;
             if (held >= stopHoldMs) stopSessionRecording();
           }
         } else {
           belowSpeedSince = null;
         }
       }
+    }
+
+    // --- コーナー進入最高速 & ボトムスピード検出 ---
+    const cornerTracker = {
+      state: 'IDLE',       // 'IDLE' | 'IN_CORNER'
+      recentSpd: [],       // 直近2.5秒の車速履歴（進入直前の真のピーク取得用）
+      lastSampleMs: 0,
+      enterMs: 0,
+      entryMax: 0,
+      apexMin: 999,
+      maxLatG: 0,
+      exitSinceMs: null,
+      showEntry: 0,
+      showMin: 0,
+      showUntilMs: 0
+    };
+
+    function resetCornerTracker() {
+      cornerTracker.state = 'IDLE';
+      cornerTracker.recentSpd = [];
+      cornerTracker.exitSinceMs = null;
+      cornerTracker.showUntilMs = 0;
+      const el = document.getElementById('cornerSpeedBanner');
+      if (el) el.style.opacity = '0';
+    }
+
+    function updateCornerSpeedTracker(nowMs) {
+      const bannerEl = document.getElementById('cornerSpeedBanner');
+      if (!bannerEl) return;
+
+      // 停車・ピットイン時はトラッカーをリセット
+      if (telem.spd < 10) {
+        cornerTracker.state = 'IDLE';
+        cornerTracker.recentSpd = [];
+        cornerTracker.exitSinceMs = null;
+      } else {
+        // 直近2.5秒の車速バッファを更新（100ms間隔）
+        if (nowMs - cornerTracker.lastSampleMs >= 100) {
+          cornerTracker.lastSampleMs = nowMs;
+          cornerTracker.recentSpd.push({ t: nowMs, spd: telem.spd });
+          while (cornerTracker.recentSpd.length > 0 && nowMs - cornerTracker.recentSpd[0].t > 2500) {
+            cornerTracker.recentSpd.shift();
+          }
+        }
+
+        const absLatG = Math.abs(telem.gy || 0);
+        const lonG = telem.gx || 0;
+
+        if (cornerTracker.state === 'IDLE') {
+          const isEntering = telem.spd >= 30 && (
+            telem.brk >= 8 || absLatG >= 0.45 || lonG <= -0.25
+          );
+          if (isEntering) {
+            let peak = telem.spd;
+            for (const p of cornerTracker.recentSpd) {
+              if (p.spd > peak) peak = p.spd;
+            }
+            cornerTracker.state = 'IN_CORNER';
+            cornerTracker.enterMs = nowMs;
+            cornerTracker.entryMax = peak;
+            cornerTracker.apexMin = telem.spd;
+            cornerTracker.maxLatG = absLatG;
+            cornerTracker.exitSinceMs = null;
+          }
+        } else {
+          // コーナリング中：ボトムスピードと最大横Gを更新
+          if (telem.spd < cornerTracker.apexMin) {
+            cornerTracker.apexMin = telem.spd;
+            cornerTracker.exitSinceMs = null;
+          }
+          if (absLatG > cornerTracker.maxLatG) cornerTracker.maxLatG = absLatG;
+
+          // 脱出判定：ブレーキOFF＋加速に転じて横Gが抜ける（または+18km/h以上加速）
+          const acceleratingOut = (telem.brk < 5 && telem.thr >= 25 && telem.spd >= cornerTracker.apexMin + 5 && absLatG < 0.50);
+          const fastExit = (telem.brk < 5 && telem.spd >= cornerTracker.apexMin + 18);
+
+          if (acceleratingOut || fastExit) {
+            if (cornerTracker.exitSinceMs === null) cornerTracker.exitSinceMs = nowMs;
+            if (fastExit || (nowMs - cornerTracker.exitSinceMs >= 350)) {
+              const spdDrop = cornerTracker.entryMax - cornerTracker.apexMin;
+              // 誤爆ガード：12km/h以上の減速 or 横G 0.55G以上、かつボトム18km/h以上
+              if ((spdDrop >= 12 || cornerTracker.maxLatG >= 0.55) && cornerTracker.apexMin >= 18) {
+                cornerTracker.showEntry = Math.round(cornerTracker.entryMax);
+                cornerTracker.showMin = Math.round(cornerTracker.apexMin);
+                cornerTracker.showUntilMs = nowMs + 4500; // 4.5秒表示
+                document.getElementById('cornerEntryMax').textContent = cornerTracker.showEntry;
+                document.getElementById('cornerApexMin').textContent = cornerTracker.showMin;
+              }
+              cornerTracker.state = 'IDLE';
+              cornerTracker.recentSpd = [{ t: nowMs, spd: telem.spd }];
+              cornerTracker.exitSinceMs = null;
+            }
+          } else {
+            cornerTracker.exitSinceMs = null;
+            // 安全弁：18秒以上コーナリング扱いならリセット
+            if (nowMs - cornerTracker.enterMs > 18000) {
+              cornerTracker.state = 'IDLE';
+            }
+          }
+        }
+      }
+
+      const visible = !isReviewMode && !driveModeActive && (nowMs < cornerTracker.showUntilMs);
+      bannerEl.style.opacity = visible ? '1' : '0';
     }
 
     function finalizeLapOnLineCross(confirmedLapTimeSec) {
@@ -1705,6 +1845,7 @@
     });
 
     function enterReviewModeWithUrl(videoUrl, hideHtmlHud = false) {
+      resetCornerTracker();
       isReviewMode = true;
       isAutoSim = false;
       document.getElementById('chkAutoSim').checked = false;
@@ -1808,7 +1949,7 @@
 
     // --- HUDパネル ドラッグ・リサイズ・自動保存 ---
     const HUD_LAYOUT_KEY = 'pit_hud_layout_v1';
-    const panels = document.querySelectorAll('#standardHUD > div, #driveHUD #panelDrive');
+    const panels = document.querySelectorAll('#standardHUD > div:not(#cornerSpeedBanner), #driveHUD #panelDrive');
 
     function updateScale(panel) {
       const baseW = parseFloat(panel.dataset.baseW) || 150;
@@ -2308,6 +2449,42 @@
         compCtx.textAlign = 'right';
         compCtx.fillText('0s (NOW)', oscX + oscW - 8, oscY + oscH - 4);
         compCtx.textAlign = 'left';
+
+        // コーナー脱出スピードの焼き込み（表示中のみ）
+        if (performance.now() < cornerTracker.showUntilMs) {
+          const bw = 420, bh = 112;
+          const bx = (CW - bw) / 2;
+          const by = CH * 0.42 - bh / 2;
+          compCtx.fillStyle = 'rgba(2, 6, 23, 0.88)';
+          compCtx.fillRect(bx, by, bw, bh);
+          compCtx.strokeStyle = 'rgba(34, 211, 238, 0.65)';
+          compCtx.lineWidth = 2;
+          compCtx.strokeRect(bx, by, bw, bh);
+
+          compCtx.textAlign = 'center';
+          compCtx.fillStyle = '#67e8f9';
+          compCtx.font = '800 18px "Barlow Condensed", sans-serif';
+          compCtx.fillText('CORNER EXIT SPEED', CW / 2, by + 24);
+
+          compCtx.fillStyle = '#94a3b8';
+          compCtx.font = 'bold 15px "Barlow Condensed", sans-serif';
+          compCtx.fillText('ENTRY MAX', bx + 105, by + 46);
+          compCtx.fillStyle = '#fcd34d';
+          compCtx.fillText('BOTTOM MIN', bx + 315, by + 46);
+
+          compCtx.fillStyle = '#ffffff';
+          compCtx.font = 'italic 900 54px "Oswald", sans-serif';
+          compCtx.fillText(String(cornerTracker.showEntry), bx + 105, by + 98);
+
+          compCtx.fillStyle = '#22d3ee';
+          compCtx.font = '900 32px "Barlow Condensed", sans-serif';
+          compCtx.fillText('▶', CW / 2, by + 88);
+
+          compCtx.fillStyle = '#fbbf24';
+          compCtx.font = 'italic 900 54px "Oswald", sans-serif';
+          compCtx.fillText(String(cornerTracker.showMin), bx + 315, by + 98);
+          compCtx.textAlign = 'left';
+        }
       }
     }
 
@@ -2359,6 +2536,7 @@
 
         updateLapAndSectorTiming(nowMs);
         evaluateAutoRecording(nowMs);
+        updateCornerSpeedTracker(nowMs);
 
         const currentDelta = isAutoSim
           ? Number((Math.sin(simPhase * 0.45) * 0.45).toFixed(3))
