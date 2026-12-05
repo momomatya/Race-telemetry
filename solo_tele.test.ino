@@ -1,2421 +1,3852 @@
 /**
- * 38Racing - M5Stack Tab5 Racing & Street Dashboard (HTML Preview Full Reproduction)
+ * 38Racing - M5Stack Tab5 Racing & Road Dashboard (Rev.6.9 G-Ball Invert Fix + Steer 1deg Step)
  * ----------------------------------------------------------------------------------
  * [Target Hardware]
- * - M5Stack Tab5 (ESP32-P4, 1280x720 IPS, PSRAM Double-Buffered)
- * - Rotation : setRotation(3) -> 1280x720 Landscape
- * - SD_MMC   : 4-bit SDIO (CLK=43, CMD=44, D0=39, D1=40, D2=41, D3=42)
- *              Optional VLW fonts in /fonts/ (auto-fallback to built-in Italic + efontJA)
- * - CAN Bus  : TWAI 1Mbps (TX=53, RX=54 / AiM Solo 2 DL EXP)
- * - BLE NUS  : "M5-38RACING-TELEM" (4-Stage Status Lamp + Track Sync)
- *
- * [UI Features - 1:1 Match with HTML Preview]
- * - Full-width 15-LED Shift Bar + Sliding Pill Tabs + Collapsible P4 Header
- * - Radial Explode / Converge Page Transitions (Cards + Contents move together!)
- * - Left/Right Swipe + Tap Controls
- * - P1: RACE   (108px LAP, 134px SPEED + RPM-only, 76px TIMER, 68px 3D BEST Δ, 6-Row Sector Board)
- * - P2: G-BALL (Timing Summary + 400px Smooth G-Force Monitor w/ Trail & Tap Zero-Cal)
- * - P3: PEDAL  (Compact Top Bar w/ 74px SPEED, Thin Steering Ring + Large G-Ball, Extra-Wide Brake/Throttle)
- * - P4: STREET (Frameless Left Metallic Menu, Concentric Water/Fuel Arcs [R=312/334],
- *               Right 620px White Tachometer w/ Dynamic REV Redline [3000-8500 RPM] & 112px Digital Speed)
+ * - M5Stack Tab5 (ESP32-P4, 1280x720 IPS, 32MB PSRAM), fixed setRotation(3)
+ * - Stack  : loopTask stack expanded to 112KB (required for 150/200px VLW glyph buffer)
+ * - Boot   : Auto RGB565 Splash Cache (/_splash_v1.bin) + Deferred BLE Init
+ * - Display: Safe LovyanGFX default + Optional ESP32-P4 PPA hardware 90deg rotation
+ *            (Serial 'F': PPA ON/OFF, 'O': 90/270deg, 'B': byte_swap ON/OFF)
+ * - SD     : Fast 3-stage auto mount + 11-Slot VLW Loader with per-canvas Font Cache
+ *            /fonts/Barlow-BlackItalic-{12,14,18,28,44,68,80,96,120,150,200}.vlw
+ * - CAN Bus: TWAI 1Mbps Normal Mode (ACK ON / No TX, TX=53, RX=54) on dedicated Core 0 Task
+ *            + Verified AiM SmartyCam 3/4 & 2 Stream Mapping (0x420..0x424, 50Hz)
+ *            + Auto SD CAN Diagnostic Logger (/can_log.txt, 120sec on CAN mode)
+ * - BLE NUS: "M5-38RACING-TELEM" (25Hz JSON TX + 4-Stage Status Indicator RX)
+ * - Audio  : M5.Speaker touch feedback tones
  */
 
-#include <M5Unified.h>
+#include <SPI.h>
+#include <SD.h>
 #include <SD_MMC.h>
+#include <M5Unified.h>
 #include <Preferences.h>
 #include <driver/twai.h>
+#include <esp_system.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
-// ESP32-P4 loopTaskのスタック容量を 8KB -> 32KB へ拡張（特大VLWフォント描画時のスタック保護エラー防止）
-SET_LOOP_TASK_STACK_SIZE(32 * 1024);
+// LovyanGFX の大型VLWフォント(120/150/200px)描画のため loopTask スタックを112KBへ拡張
+#ifdef SET_LOOP_TASK_STACK_SIZE
+SET_LOOP_TASK_STACK_SIZE(112 * 1024);
+#else
+extern "C" size_t getArduinoLoopTaskStackSize(void) { return 112 * 1024; }
+#endif
 
-// --- SD_MMC 4-bit SDIO ピン設定 (M5Stack Tab5) ---
-#define TAB5_SD_CLK 43
-#define TAB5_SD_CMD 44
-#define TAB5_SD_D0  39
-#define TAB5_SD_D1  40
-#define TAB5_SD_D2  41
-#define TAB5_SD_D3  42
+// PPA ハードウェア回転の起動時デフォルト設定（'F' テストで向き・色が正常なら 1 に変更可）
+#define PPA_DEFAULT_ON 0
 
-// --- CAN (TWAI) ピン設定 (Grove Port.A) ---
-#define CAN_TX_PIN GPIO_NUM_53
-#define CAN_RX_PIN GPIO_NUM_54
+// ESP32-P4 ハードウェアPPA
+#if __has_include(<driver/ppa.h>) && __has_include(<lgfx/v1/platforms/esp32p4/Panel_DSI.hpp>)
+  #define USE_ESP32P4_PPA 1
+  #include <driver/ppa.h>
+  #include <esp_heap_caps.h>
+  #include <lgfx/v1/platforms/esp32p4/Panel_DSI.hpp>
+  #if __has_include(<esp_cache.h>)
+    #include <esp_cache.h>
+    #define HAS_ESP_CACHE_MSYNC 1
+  #else
+    #define HAS_ESP_CACHE_MSYNC 0
+  #endif
+#else
+  #define USE_ESP32P4_PPA 0
+  #define HAS_ESP_CACHE_MSYNC 0
+#endif
 
-// --- カラーパレット (RGB565: HTMLプレビュー準拠) ---
-static const uint16_t COL_BLACK       = 0x0000;
-static const uint16_t COL_BG          = 0x0862; // #0b0e14
-static const uint16_t COL_CARBON_A    = 0x10A3; // 斜めカーボン線
-static const uint16_t COL_CARD_TOP    = 0x18E5; // #161d29
-static const uint16_t COL_CARD_BOT    = 0x0883; // #0c1018
-static const uint16_t COL_CARD_DARK   = 0x0842; // #020617
-static const uint16_t COL_BORDER      = 0x39E9; // メタリック枠
-static const uint16_t COL_SLATE_700   = 0x31C9;
-static const uint16_t COL_SLATE_400   = 0x9517; // #94a3b8
-static const uint16_t COL_SLATE_300   = 0xCE79; // #cbd5e1
-static const uint16_t COL_WHITE       = 0xFFFF;
-static const uint16_t COL_OFFWHITE    = 0xF7DF; // #f8fafc
-static const uint16_t COL_CYAN        = 0x269D; // #22d3ee
-static const uint16_t COL_CYAN_DARK   = 0x09C9; // #083344
-static const uint16_t COL_AMBER       = 0xFDE4; // #fbbf24
-static const uint16_t COL_AMBER_LIGHT = 0xFEEA; // #fcd34d
-static const uint16_t COL_AMBER_BG    = 0x28E1; // #2d1c0a
-static const uint16_t COL_AMBER_BRD   = 0xF4E1; // #f59e0b
-static const uint16_t COL_EMERALD     = 0x3693; // #34d399
-static const uint16_t COL_EMERALD_BG  = 0x0964; // #064e3b
-static const uint16_t COL_EMERALD_BRD = 0x154A; // #10b981
-static const uint16_t COL_BLUE        = 0x231D; // #2563eb
-static const uint16_t COL_BLUE_DARK   = 0x1A7B; // #1d4ed8
-static const uint16_t COL_BLUE_LIGHT  = 0x653F; // #60a5fa
-static const uint16_t COL_ROSE        = 0xE0E9; // #e11d48
-static const uint16_t COL_ROSE_LIGHT  = 0xFB90; // #fb7185
-static const uint16_t COL_GREEN       = 0x262B; // #22c55e
-static const uint16_t COL_YELLOW      = 0xED81; // #eab308
-static const uint16_t COL_RED         = 0xEA28; // #ef4444
-static const uint16_t COL_RED_BRIGHT  = 0xF806; // #ff0033
-static const uint16_t COL_LED_OFF     = 0x1906; // #1a2230
-static const uint16_t COL_TRANS_KEY   = 0xF81F; // スプライト透過キー
+// Solo 2 DL EXPポートと 1対1直結時は必ず 1（ACK正常応答・Tab5からフレーム送信は一切なし）
+// ※SmartyCam実機と並列接続してスニファ運用する場合のみ 0 (LISTEN_ONLY)
+#define CAN_USE_NORMAL_MODE 1
 
-// --- PSRAM スプライト（ダブルバッファ＆静的キャッシュ） ---
-M5Canvas sprFrame(&M5.Display);
-M5Canvas sprCarbonBg(&M5.Display);
-M5Canvas sprTachoBg(&M5.Display);
-M5Canvas sprLedBar(&M5.Display);       // 1280x42 シフトLED専用高速バッファ
-M5Canvas sprWidget(&M5.Display);       // 620x620 部分更新用高速バッファ
-M5Canvas sprPageCache[4] = {           // 4ページ分の事前レンダリングキャッシュ（遷移フリーズ0ms化）
-  M5Canvas(&M5.Display),
-  M5Canvas(&M5.Display),
-  M5Canvas(&M5.Display),
-  M5Canvas(&M5.Display)
-};
-bool pageCacheDirty[4] = {true, true, true, true};
+// SmartyCam ストリーム運用時：CC09(0x422 Byte0-1)に LIGHT_BITS を乗せる場合は 1
+#define SC2_LIGHT_ON_0x422_CC09 1
+// RS3 計算チャンネル LIGHT_BITS で f1=TURN_L(bit0), f2=TURN_R(bit1) を直接割り当てるためスワップOFF
+#define SC2_SWAP_TURN_LR 0
+// SmartyCam ギア受信スケール除数（1=そのまま, 10=x10受信時）
+#define SC2_GEAR_DIV 1
+// Gセンサー符号反転（実走でGボールの前後・左右が逆だったため両方反転）
+#define CAN_INVERT_LAT_G 1
+#define CAN_INVERT_LON_G 1
+// ステアリング舵角の符号反転（左右が逆だったため 1 に設定／もし逆になる場合は 0 に変更）
+#define CAN_INVERT_STEER 1
+// ステアリング舵角の倍率補正（AiM 0x423 W0 は 1 deg/LSB 正式仕様のため 1.0f）
+#define CAN_STEER_SCALE 1.0f
 
-// --- 部分更新・ダーティ管理 ---
-bool staticDirty     = true;
-bool prevRevFlash    = false;
-int  lastDrawnSec    = -1;
-int  lastDrawnLedCnt = -99;
-int  lastP1Speed     = -1;
-int  lastP1Rpm       = -1;
-int  lastP1Lap10     = -1;
-int  lastP1Delta100  = -9999;
-int  lastP1DeltaFast = -1; // 画面上のBEST Δカード色 (-1:未描画, 0:赤, 1:青)
-int  lastP4Speed     = -1;
-int  lastP4Gear      = -99;
-int  lastP4RpmStep   = -1;
-float lastP4NeedleDeg = -999.0f;
-int  lastP3BrakeFill = -1;
-int  lastP3BrakePeak = -1;
-int  lastP3ThrFill   = -1;
-int  lastP3BrakePct  = -1;
-int  lastP3ThrPct    = -1;
-int  lastP3Speed     = -1;
-int  lastP3Gear      = -99;
-float lastP3SteerDeg = -999.0f;
-uint32_t lastRenderMs = 0;
+// =========================================================================
+// バックライト PWM 200Hz 化 ＆ 輝度 4 段階設定（NIGHT / 45% / 80% / 100%）
+// =========================================================================
+#define TAB5_BL_PWM_FREQ_HZ  1000   // Tab5 低輝度頭打ち対策（推奨: 200Hz）
+#define TAB5_BL_NIGHT_PWM    12    // NIGHT時のPWM値 (1〜255、約5%相当。暗すぎ/明るすぎなら 6〜25 で調整)
 
-// --- SDカード VLWフォント状態（PSRAMに一括ロードして爆速描画） ---
-bool sdMounted = false;
-bool hasVlwNumBig   = false; // /fonts/BarlowBI_120.vlw
-bool hasVlwNumMed   = false; // /fonts/BarlowBI_68.vlw
-bool hasVlwNumSm    = false; // /fonts/BarlowBI_44.vlw
-bool hasVlwUi       = false; // /fonts/BarlowBI_28.vlw
+static constexpr int     BRT_COUNT          = 4;
+static constexpr uint8_t BRT_PWM[BRT_COUNT] = { TAB5_BL_NIGHT_PWM, 115, 204, 255 }; // NIGHT, 45%, 80%, 100%
+static constexpr const char* BRT_LABEL[BRT_COUNT] = { "NIGHT", "45%", "80%", "100%" };
 
-uint8_t* vlwBuf120 = nullptr;
-uint8_t* vlwBuf68  = nullptr;
-uint8_t* vlwBuf44  = nullptr;
-uint8_t* vlwBuf28  = nullptr;
-
-// 全キャンバス共通のVLWロード状態キャッシュ（不要なunload/loadの嵐を完全防止）
-struct CanvasFontSlot {
-  M5Canvas*      canvas;
-  const uint8_t* vlw;
-};
-static CanvasFontSlot gFontSlots[12] = {};
-
-static void ensureCanvasVlw(M5Canvas& c, const uint8_t* vlw) {
-  int freeIdx = -1;
-  for (int i = 0; i < 12; i++) {
-    if (gFontSlots[i].canvas == &c) {
-      if (gFontSlots[i].vlw == vlw) return; // 既に同じVLWがロード済みなら何もしない
-      c.unloadFont();
-      if (vlw) c.loadFont(vlw);
-      gFontSlots[i].vlw = vlw;
-      return;
-    }
-    if (freeIdx < 0 && gFontSlots[i].canvas == nullptr) freeIdx = i;
+// M5GFX のバックライト (Light_PWM) を 200Hz・オフセット0 で再初期化する関数
+static void initTab5BacklightPwm200Hz(uint8_t initialPwm) {
+  auto* panel = static_cast<lgfx::Panel_Device*>(M5.Display.getPanel());
+  if (panel && panel->getLight()) {
+    auto* bl = static_cast<lgfx::Light_PWM*>(panel->getLight());
+    auto cfg = bl->config();
+    uint32_t oldFreq   = cfg.freq;
+    uint8_t  oldOffset = cfg.offset;
+    cfg.freq   = TAB5_BL_PWM_FREQ_HZ;
+    cfg.offset = 0; // 下限かさ上げを解除して超低輝度を有効化
+    bl->config(cfg);
+    bl->init(initialPwm);
+    Serial.printf("[BL] pin=%d ch=%u freq:%lu->%luHz offset:%u->%u pwm=%u\n",
+                  (int)cfg.pin_bl, (unsigned)cfg.pwm_channel,
+                  (unsigned long)oldFreq, (unsigned long)cfg.freq,
+                  (unsigned)oldOffset, (unsigned)cfg.offset,
+                  (unsigned)initialPwm);
   }
-  c.unloadFont();
-  if (vlw) c.loadFont(vlw);
-  if (freeIdx >= 0) {
-    gFontSlots[freeIdx].canvas = &c;
-    gFontSlots[freeIdx].vlw    = vlw;
-  }
+  M5.Display.setBrightness(initialPwm);
 }
 
-// SDカードのVLWファイルをPSRAMへ丸ごと読み込むヘルパー
-static uint8_t* loadVlwFromPath(const char* fullPath) {
-  File f = SD_MMC.open(fullPath, FILE_READ);
-  if (!f) return nullptr;
-  size_t sz = f.size();
-  if (sz < 32) { f.close(); return nullptr; }
-  uint8_t* buf = (uint8_t*)ps_malloc(sz);
-  if (!buf) {
-    Serial.printf("[FONT] ps_malloc failed (%u bytes): %s\n", (unsigned)sz, fullPath);
-    f.close();
-    return nullptr;
-  }
-  size_t readLen = f.read(buf, sz);
-  f.close();
-  if (readLen != sz) {
-    free(buf);
-    return nullptr;
-  }
-  Serial.printf("[FONT] Loaded to PSRAM: %s (%u bytes)\n", fullPath, (unsigned)sz);
-  return buf;
-}
+// =========================================================================
+// ハードウェア・画面・通信・カラー定数
+// =========================================================================
+static constexpr int SCR_W     = 1280;
+static constexpr int SCR_H     = 720;
+static constexpr int NUM_PAGES = 4;
 
-// 大文字小文字を無視して拡張子 .vlw か判定
-static bool endsWithVlw(const char* name) {
-  size_t n = strlen(name);
-  if (n < 4) return false;
-  const char* ext = name + (n - 4);
-  return (ext[0] == '.') &&
-         (ext[1] == 'v' || ext[1] == 'V') &&
-         (ext[2] == 'l' || ext[2] == 'L') &&
-         (ext[3] == 'w' || ext[3] == 'W');
-}
+// P2: RACE+ 専用インジケーターバー位置・高さ
+static constexpr int P2_IND_Y  = 88;
+static constexpr int P2_IND_H  = 70;
 
-// /fonts, /font, / を自動走査して .vlw ファイルを名前・サイズ順で自動ロード
-static void autoLoadVlwFonts() {
-  static const char* dirs[3] = {"/fonts", "/font", "/"};
-  static char   foundPaths[16][128];
-  static size_t foundSizes[16];
-  int    foundCnt = 0;
+// M5Stack Tab5 SDIO / CAN ピン定義
+static constexpr int SD_PIN_CLK = 43;
+static constexpr int SD_PIN_CMD = 44;
+static constexpr int SD_PIN_D0  = 39;
+static constexpr int SD_PIN_D1  = 40;
+static constexpr int SD_PIN_D2  = 41;
+static constexpr int SD_PIN_D3  = 42;
 
-  for (int d = 0; d < 3; d++) {
-    File dir = SD_MMC.open(dirs[d]);
-    if (!dir || !dir.isDirectory()) continue;
-    Serial.printf("[SD LS] %s:\n", dirs[d]);
-    File entry = dir.openNextFile();
-    int listed = 0;
-    while (entry && listed < 30) {
-      const char* ename = entry.name();
-      size_t esz = entry.size();
-      Serial.printf("  - %s (%u bytes)\n", ename, (unsigned)esz);
-      if (!entry.isDirectory() && endsWithVlw(ename) && foundCnt < 16) {
-        if (ename[0] == '/') {
-          snprintf(foundPaths[foundCnt], sizeof(foundPaths[0]), "%s", ename);
-        } else if (strcmp(dirs[d], "/") == 0) {
-          snprintf(foundPaths[foundCnt], sizeof(foundPaths[0]), "/%s", ename);
-        } else {
-          snprintf(foundPaths[foundCnt], sizeof(foundPaths[0]), "%s/%s", dirs[d], ename);
-        }
-        foundSizes[foundCnt] = esz;
-        foundCnt++;
-      }
-      entry = dir.openNextFile();
-      listed++;
-    }
-    dir.close();
-  }
+static constexpr gpio_num_t CAN_TX_PIN = GPIO_NUM_53;
+static constexpr gpio_num_t CAN_RX_PIN = GPIO_NUM_54;
 
-  if (foundCnt == 0) {
-    Serial.println("[FONT] No .vlw files found in /fonts, /font, or /");
-    return;
-  }
+// CAN 自動診断ログ（SDカード保存：MODE:CAN 中に 120 秒間自動記録）
+static const char*        CAN_LOG_PATH    = "/can_log.txt";
+static constexpr uint32_t CAN_LOG_MAX_SEC = 120;
+static constexpr size_t   CAN_LOG_MAX_SZ  = 512 * 1024;
+static constexpr uint16_t AIM_NA_WORD     = 0xCFFE; // Little-Endian [FE CF] = 未割当/未計測(N/A)
 
-  // ファイルサイズ降順にソート（大きいフォントほどファイルサイズが大きい）
-  for (int i = 0; i < foundCnt - 1; i++) {
-    for (int j = i + 1; j < foundCnt; j++) {
-      if (foundSizes[j] > foundSizes[i]) {
-        size_t ts = foundSizes[i]; foundSizes[i] = foundSizes[j]; foundSizes[j] = ts;
-        static char tp[128]; memcpy(tp, foundPaths[i], 128); memcpy(foundPaths[i], foundPaths[j], 128); memcpy(foundPaths[j], tp, 128);
-      }
-    }
-  }
+// BLE Nordic UART Service (NUS)
+static const char* BLE_DEV_NAME = "M5-38RACING-TELEM";
+static const char* NUS_SVC_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";
+static const char* NUS_RX_UUID  = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";
+static const char* NUS_TX_UUID  = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E";
 
-  // 1) ファイル名に含まれるサイズ数字 (120 / 68 / 44 / 28) で優先マッチ
-  auto pickByToken = [&](const char* tok) -> int {
-    for (int i = 0; i < foundCnt; i++) {
-      if (strstr(foundPaths[i], tok) != nullptr) return i;
-    }
-    return -1;
-  };
-  int idx120 = pickByToken("120");
-  int idx68  = pickByToken("68");
-  int idx44  = pickByToken("44");
-  int idx28  = pickByToken("28");
-
-  // 2) 数字が一致しなかったスロットはサイズ順のファイルから自動割り当て
-  if (idx120 < 0) idx120 = 0;
-  if (idx68  < 0) idx68  = (foundCnt > 1) ? 1 : 0;
-  if (idx44  < 0) idx44  = (foundCnt > 2) ? 2 : idx68;
-  if (idx28  < 0) idx28  = foundCnt - 1;
-
-  vlwBuf120 = loadVlwFromPath(foundPaths[idx120]);
-  vlwBuf68  = (idx68 == idx120) ? vlwBuf120 : loadVlwFromPath(foundPaths[idx68]);
-  vlwBuf44  = (idx44 == idx68)  ? vlwBuf68  : loadVlwFromPath(foundPaths[idx44]);
-  vlwBuf28  = (idx28 == idx44)  ? vlwBuf44  : loadVlwFromPath(foundPaths[idx28]);
-
-  hasVlwNumBig = (vlwBuf120 != nullptr);
-  hasVlwNumMed = (vlwBuf68  != nullptr);
-  hasVlwNumSm  = (vlwBuf44  != nullptr);
-  hasVlwUi     = (vlwBuf28  != nullptr);
-}
-
-// --- 画面＆モード状態 ---
-bool isDemoMode = false; // デフォルトは実車CAN待機モード（右上MODEボタンでDEMO切替可）
-bool canOk      = false;
-int  currentPage = 0;    // 0:P1 RACE, 1:P2 G-BALL, 2:P3 PEDAL, 3:P4 STREET
-
-// --- 4段階 安心ランプ状態 (0:BLE WAIT, 1:PC WAIT, 2:ALL OK, 3:● REC ON) ---
-int lampState = 2; // 初期 ALL OK
-
-// --- ヘッダー格納アニメーション (P4時に0.0へ、P1-P3時に1.0へ) ---
-float headerVis = 1.0f;
-
-// --- タブ スライドピル アニメーション ---
-float tabPillX = 14.0f;
-float tabPillW = 112.0f;
-
-// --- P4 左メニュー状態 ---
-bool  p4MenuOpen        = true;
-float p4MenuVis         = 1.0f;
-int   p4SelectedRow     = 0;
-
-// --- 分解・収束トランジション ---
-bool     isTransitioning   = false;
-int      transFromPage     = 0;
-int      transToPage       = 0;
-uint32_t transStartMs      = 0;
-uint32_t transPhaseStartMs = 0;
-int      transFrameCnt     = 0;
-int      transLeaveFrames  = 0;
-int      transEnterFrames  = 0;
-int      transPhase        = 0; // 0:退場(中央→四方へ分散), 1:入場(四方→中央へ収束)
-static const uint32_t TRANS_LEAVE_MS = 240;
-static const uint32_t TRANS_ENTER_MS = 300;
-bool     touchTracking = false;
-bool     touchConsumed = false;
-int      touchStartX   = 0;
-int      touchStartY   = 0;
-int      touchLastX    = 0;
-int      touchLastY    = 0;
-bool     touchMoved    = false;
-
-// --- 設定 (NVS保存) ---
-Preferences prefs;
-int shiftLimitRpm = 7000;
-int brightnessPct = 85;
-int circuitIdx    = 0;
-
-struct CircuitInfo {
-  const char* name;
-  float lengthM;
+// 起動画面高速RGB565キャッシュ
+static const char*        SPLASH_CACHE_PATH  = "/_splash_v1.bin";
+static constexpr uint32_t SPLASH_CACHE_MAGIC = 0x38535031UL; // "8SP1"
+struct SplashCacheHeader {
+  uint32_t magic;
+  uint32_t srcSize;
+  uint32_t width;
+  uint32_t height;
 };
-static const CircuitInfo CIRCUITS[] = {
-  {"SODEGAURA", 2436.0f},
-  {"FSW",       4563.0f},
-  {"TC2000",    2045.0f},
-  {"MOTEGI",    4801.0f},
-  {"SUGO",      3704.0f},
-  {"NIKKO",     1030.0f}
-};
-static const int CIRCUIT_COUNT = sizeof(CIRCUITS) / sizeof(CIRCUITS[0]);
-static const int REV_PRESETS[] = {3000, 6000, 6500, 7000, 7500, 8000, 8500};
-static const int REV_PRESET_COUNT = sizeof(REV_PRESETS) / sizeof(REV_PRESETS[0]);
+// 輝度ステップ・サーキット名・セッションタイマープリセット
+//static const uint8_t BRT_LEVELS[7]         = { 40, 75, 115, 155, 190, 220, 255 };
+//static const char*   BRT_NAMES[7]          = { "15%", "30%", "45%", "60%", "75%", "85%", "100%" };
+static const char*   CIRCUIT_NAMES[4]      = { "SODEGAURA", "TSUKUBA", "FUJI", "NIKKO" };
+static const char*   CIRCUIT_BLE_CODES[4]  = { "SODEGAURA", "TC2000",  "FSW",  "NIKKO" };
+static const int     SESSION_PRESET_MIN[4] = { 10, 15, 20, 30 };
 
-// --- テレメトリデータ（実車CAN待機時は0クリア状態で起動） ---
+// 水温・燃料カラー警告しきい値
+static constexpr float WATER_COLD_C = 55.0f;
+static constexpr float WATER_HOT_C  = 105.0f;
+static constexpr float FUEL_LOW_PCT = 15.0f;
+
+// 灯火ビット (LIGHT_BITS)
+static constexpr uint16_t LBIT_TURN_L  = (1u << 0);
+static constexpr uint16_t LBIT_TURN_R  = (1u << 1);
+static constexpr uint16_t LBIT_LOW_SML = (1u << 2);
+static constexpr uint16_t LBIT_HIGH    = (1u << 3);
+static constexpr uint16_t LBIT_PARKBK  = (1u << 4);
+
+// 警告灯ビット (WARN_BITS)
+static constexpr uint16_t WBIT_OIL     = (1u << 0);
+static constexpr uint16_t WBIT_DSC_OFF = (1u << 1);
+static constexpr uint16_t WBIT_DSC_ACT = (1u << 2);
+static constexpr uint16_t WBIT_MIL     = (1u << 3);
+static constexpr uint16_t WBIT_ABS     = (1u << 4);
+static constexpr uint16_t WBIT_BATT    = (1u << 5);
+static constexpr uint16_t WBIT_EPS     = (1u << 6);
+
+// LovyanGFX テキスト配置エイリアス
+static constexpr lgfx::textdatum_t DATUM_TL = lgfx::top_left;
+static constexpr lgfx::textdatum_t DATUM_ML = lgfx::middle_left;
+static constexpr lgfx::textdatum_t DATUM_MC = lgfx::middle_center;
+static constexpr lgfx::textdatum_t DATUM_MR = lgfx::middle_right;
+
+// RGB565 カラーパレット
+static constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
+  return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+}
+
+// ナイトカラー減光率（好みで調整OK：小さいほど暗くなる）
+// 目安：0.35f = 夜間ちょうど良い暗さ / 0.25f = 超暗め / 0.45f = やや明るめ
+static constexpr float NIGHT_FG_GAIN  = 0.35f; // 文字・数値・ゲージ・枠線
+static constexpr float NIGHT_BG_GAIN  = 0.16f; // 背景・カード・P4青パネル（ほぼ黒へ）
+static constexpr float NIGHT_BLUE_CUT = 0.78f; // 青成分を少し抑えて目に優しい色味へ
+
+static bool isNightPalette = false;
+
+static uint16_t rgb565Mode(uint8_t r, uint8_t g, uint8_t b, bool night, float gain) {
+  if (!night) return rgb565(r, g, b);
+  float rr = r * gain;
+  float gg = g * gain;
+  float bb = b * gain * NIGHT_BLUE_CUT;
+  return rgb565((uint8_t)(rr > 255.0f ? 255 : rr),
+                (uint8_t)(gg > 255.0f ? 255 : gg),
+                (uint8_t)(bb > 255.0f ? 255 : bb));
+}
+
+static uint16_t COL_BLACK      = rgb565(0, 0, 0);
+static uint16_t COL_WHITE      = rgb565(255, 255, 255);
+static uint16_t COL_BG         = rgb565(6, 12, 24);
+static uint16_t COL_CARD_DARK  = rgb565(10, 20, 42);
+static uint16_t COL_CARD_TOP   = rgb565(16, 32, 66);
+static uint16_t COL_BORDER     = rgb565(48, 86, 148);
+static uint16_t COL_CYAN       = rgb565(34, 211, 238);
+static uint16_t COL_BLUE       = rgb565(59, 130, 246);
+static uint16_t COL_BLUE_DARK  = rgb565(12, 34, 68);
+static uint16_t COL_GREEN      = rgb565(34, 197, 94);
+static uint16_t COL_GREEN_DIM  = rgb565(14, 92, 68);
+static uint16_t COL_GREEN_CARD = rgb565(12, 138, 72);
+static uint16_t COL_YELLOW     = rgb565(250, 204, 21);
+static uint16_t COL_AMBER      = rgb565(245, 158, 11);
+static uint16_t COL_RED        = rgb565(220, 38, 38);
+static uint16_t COL_RED_BRIGHT = rgb565(244, 42, 66);
+static uint16_t COL_RED_DARK   = rgb565(76, 12, 20);
+static uint16_t COL_PINK_CARD  = rgb565(225, 29, 96);
+static uint16_t COL_OPT_BG     = rgb565(8, 128, 198);
+static uint16_t COL_SLATE_200  = rgb565(203, 213, 225);
+static uint16_t COL_SLATE_400  = rgb565(148, 163, 184);
+static uint16_t COL_SLATE_600  = rgb565(71, 85, 105);
+static uint16_t COL_SLATE_700  = rgb565(51, 65, 85);
+static uint16_t COL_IND_BG     = rgb565(12, 22, 44);
+static uint16_t COL_ICON_OFF   = rgb565(42, 54, 76);
+static uint16_t COL_ROAD_BG    = rgb565(36, 54, 92);
+static uint16_t COL_ROAD_FTR   = rgb565(52, 72, 110);
+static uint16_t COL_LEATHER_DK = rgb565(22, 26, 34);
+static uint16_t COL_LEATHER_MD = rgb565(46, 52, 64);
+static uint16_t COL_LEATHER_GR = rgb565(72, 80, 96);
+static uint16_t COL_ALUM_LITE  = rgb565(176, 188, 206);
+
+static void applyColorPalette(bool night) {
+  isNightPalette = night;
+  COL_BLACK      = rgb565(0, 0, 0);
+  COL_WHITE      = rgb565Mode(255, 255, 255, night, NIGHT_FG_GAIN);
+  COL_BG         = rgb565Mode(6,   12,  24,  night, NIGHT_BG_GAIN);
+  COL_CARD_DARK  = rgb565Mode(10,  20,  42,  night, NIGHT_BG_GAIN);
+  COL_CARD_TOP   = rgb565Mode(16,  32,  66,  night, NIGHT_BG_GAIN);
+  COL_BORDER     = rgb565Mode(48,  86,  148, night, NIGHT_FG_GAIN);
+  COL_CYAN       = rgb565Mode(34,  211, 238, night, NIGHT_FG_GAIN);
+  COL_BLUE       = rgb565Mode(59,  130, 246, night, NIGHT_FG_GAIN);
+  COL_BLUE_DARK  = rgb565Mode(12,  34,  68,  night, NIGHT_BG_GAIN);
+  COL_GREEN      = rgb565Mode(34,  197, 94,  night, NIGHT_FG_GAIN);
+  COL_GREEN_DIM  = rgb565Mode(14,  92,  68,  night, NIGHT_BG_GAIN);
+  COL_GREEN_CARD = rgb565Mode(12,  138, 72,  night, NIGHT_FG_GAIN);
+  COL_YELLOW     = rgb565Mode(250, 204, 21,  night, NIGHT_FG_GAIN);
+  COL_AMBER      = rgb565Mode(245, 158, 11,  night, NIGHT_FG_GAIN);
+  COL_RED        = rgb565Mode(220, 38,  38,  night, NIGHT_FG_GAIN);
+  COL_RED_BRIGHT = rgb565Mode(244, 42,  66,  night, NIGHT_FG_GAIN);
+  COL_RED_DARK   = rgb565Mode(76,  12,  20,  night, NIGHT_BG_GAIN);
+  COL_PINK_CARD  = rgb565Mode(225, 29,  96,  night, NIGHT_FG_GAIN);
+  COL_OPT_BG     = rgb565Mode(8,   128, 198, night, NIGHT_FG_GAIN);
+  COL_SLATE_200  = rgb565Mode(203, 213, 225, night, NIGHT_FG_GAIN);
+  COL_SLATE_400  = rgb565Mode(148, 163, 184, night, NIGHT_FG_GAIN);
+  COL_SLATE_600  = rgb565Mode(71,  85,  105, night, NIGHT_FG_GAIN);
+  COL_SLATE_700  = rgb565Mode(51,  65,  85,  night, NIGHT_BG_GAIN);
+  COL_IND_BG     = rgb565Mode(12,  22,  44,  night, NIGHT_BG_GAIN);
+  COL_ICON_OFF   = rgb565Mode(42,  54,  76,  night, NIGHT_BG_GAIN);
+  COL_ROAD_BG    = rgb565Mode(36,  54,  92,  night, NIGHT_BG_GAIN);
+  COL_ROAD_FTR   = rgb565Mode(52,  72,  110, night, NIGHT_BG_GAIN);
+  COL_LEATHER_DK = rgb565Mode(22,  26,  34,  night, NIGHT_BG_GAIN);
+  COL_LEATHER_MD = rgb565Mode(46,  52,  64,  night, NIGHT_BG_GAIN);
+  COL_LEATHER_GR = rgb565Mode(72,  80,  96,  night, NIGHT_FG_GAIN);
+  COL_ALUM_LITE  = rgb565Mode(176, 188, 206, night, NIGHT_FG_GAIN);
+}
+
+// =========================================================================
+// VLW 11スロット自動ローダー（12 / 14 / 18 / 28 / 44 / 68 / 80 / 96 / 120 / 150 / 200）
+// =========================================================================
+struct RamVlwFont {
+  uint8_t* data     = nullptr;
+  size_t   len      = 0;
+  int      pxSize   = 0;
+  int      digitW   = 0;
+  int      avgCharW = 0;
+  int      lineH    = 0;
+  bool     loaded   = false;
+};
+
+static constexpr int NUM_VLW_SLOTS = 11;
+static RamVlwFont vlwFonts[NUM_VLW_SLOTS];
+static const int  VLW_TARGET_SIZES[NUM_VLW_SLOTS] = { 12, 14, 18, 28, 44, 68, 80, 96, 120, 150, 200 };
+static const char* VLW_PATHS[NUM_VLW_SLOTS] = {
+  "/fonts/Barlow-BlackItalic-12.vlw",
+  "/fonts/Barlow-BlackItalic-14.vlw",
+  "/fonts/Barlow-BlackItalic-18.vlw",
+  "/fonts/Barlow-BlackItalic-28.vlw",
+  "/fonts/Barlow-BlackItalic-44.vlw",
+  "/fonts/Barlow-BlackItalic-68.vlw",
+  "/fonts/Barlow-BlackItalic-80.vlw",
+  "/fonts/Barlow-BlackItalic-96.vlw",
+  "/fonts/Barlow-BlackItalic-120.vlw",
+  "/fonts/Barlow-BlackItalic-150.vlw",
+  "/fonts/Barlow-BlackItalic-200.vlw"
+};
+
+struct CanvasFontState {
+  const M5Canvas* canvas = nullptr;
+  int             slot   = -1;
+};
+static constexpr int MAX_CANVAS_FONT_STATES = 10;
+static CanvasFontState canvasFontStates[MAX_CANVAS_FONT_STATES];
+
+// =========================================================================
+// データ構造・CAN Core 0 専用タスク共有ステート・グローバル状態
+// =========================================================================
+struct GPoint { float gx; float gy; };
+
 struct TelemetryData {
-  int   rpm          = 0;
-  float speedKmh     = 0.0f;
-  int   gear         = 0;
-  float waterTempC   = 0.0f;
-  float oilTempC     = 0.0f;
-  float ambientTempC = 25.0f;
-  float oilPressBar  = 0.0f;
-  float fuelPct      = 0.0f;
-  float throttlePct  = 0.0f;
-  float brakePct     = 0.0f;
-  float brakePeakPct = 0.0f;
-  float brakeMpa     = 0.0f;
-  float steerDeg     = 0.0f;
-  float latG         = 0.0f;
-  float lonG         = 0.0f;
-  int   lapCount     = 0;
-  float lapTimeSec   = 0.0f;
-  float lastLapSec   = 0.0f;
-  float bestLapSec   = 0.0f;
-  float optLapSec    = 0.0f;
-  float targetLapSec = 0.0f;
-  float deltaSec     = 0.0f;
-  float s1Sec        = 0.0f;
-  float s2Sec        = 0.0f;
-  float s3Sec        = 0.0f;
-  float ds1          = 0.0f;
-  float ds2          = 0.0f;
-  float ds3          = 0.0f;
-  int   lapDistM     = 0;
-  int   sessionSec   = 900;
-  float tripKm       = 0.0f;
-  int   clockHour    = 14;
-  int   clockMin     = 25;
-  int   clockSec     = 0;
-} telem;
+  int      rpm          = 0;
+  float    speedKmh     = 0.0f;
+  int      gear         = 0;      // 0=N, 1..6=1..6, 7=R
+  float    throttlePct  = 0.0f;
+  float    brakePct     = 0.0f;
+  float    brakePeakPct = 0.0f;
+  uint32_t brakePeakMs  = 0;
+  float    steerDeg     = 0.0f;
+  float    latG         = 0.0f;
+  float    lonG         = 0.0f;
+  float    waterTempC   = 85.0f;
+  float    ambientTempC = 18.0f;
+  float    battVolt     = 14.2f;
+  float    fuelRawPct   = 72.0f;
+  float    fuelPct      = 72.0f;
+  int      lapCount     = 6;
+  float    lapTimeSec   = 2.60f;
+  float    lastLapSec   = 75.58f;
+  float    bestLapSec   = 73.94f;
+  float    optLapSec    = 73.62f;
+  float    deltaSec     = +0.24f;
+  float    s1Sec        = 24.68f;
+  float    s1Delta      = -0.24f;
+  float    s2Sec        = 26.42f;
+  float    s2Delta      = +0.12f;
+  float    s3Sec        = 23.18f;
+  float    s3Delta      = -0.18f;
+  float    lastDelta    = +0.24f;
+  float    sessionSec   = 1200.0f; // 初期値 20:00（loadSettings で NVS プリセット反映）
+  float    lapDistM     = 1380.0f;
+  float    tripKm       = 12.4f;
+  double   lat          = 35.4245;
+  double   lon          = 140.0298;
 
-struct GPoint { float x; float y; };
-static const int G_TRAIL_MAX = 20;
-GPoint gTrail[G_TRAIL_MAX];
-int    gTrailCount = 0;
-float  gZeroLat = 0.0f;
-float  gZeroLon = 0.0f;
+  // 灯火・警告状態
+  uint16_t lightBits    = 0;
+  uint16_t warnBits     = 0;
 
-// --- 数値・イージングヘルパー ---
-static float clampf(float v, float lo, float hi) {
+  // 通信状態
+  bool     canAlive     = false;
+  uint32_t lastCanMs    = 0;
+  uint32_t canRxCount   = 0;
+};
+
+TelemetryData telem;
+
+// Core 0 CAN 受信スナップショット＆共有データ
+static constexpr int MAX_CAN_TRACK_IDS = 16;
+struct CanIdSnap {
+  uint32_t id          = 0;
+  uint8_t  dlc         = 0;
+  uint8_t  data[8]     = {0};
+  uint32_t totalCnt    = 0;
+  uint32_t prevSecCnt  = 0;
+  uint16_t hz          = 0;
+  uint32_t lastMs      = 0;
+  bool     used        = false;
+};
+
+struct CanLiveState {
+  bool     has0x420     = false;
+  bool     has0x422     = false;
+  bool     has0x423     = false;
+  bool     has0x424     = false;
+  bool     hasFuel      = false;
+  bool     hasBatt      = false;
+  bool     fuelSnapped  = false;
+  int      rpm          = 0;
+  float    speedKmh     = 0.0f;
+  int      gear         = 0;
+  float    waterTempC   = 85.0f;
+  float    throttlePct  = 0.0f;
+  float    brakePct     = 0.0f;
+  uint16_t lightBits    = 0;
+  float    steerDeg     = 0.0f;
+  float    ambientTempC = 18.0f;
+  float    latG         = 0.0f;
+  float    lonG         = 0.0f;
+  float    battVolt     = 14.2f;
+  float    fuelRawPct   = 72.0f;
+  uint32_t rxCount      = 0;
+  uint32_t rx420Count   = 0;
+  uint32_t lastRxMs     = 0;
+  uint32_t busOffCount  = 0;
+  uint32_t rxFullCount  = 0;
+};
+
+portMUX_TYPE canMux        = portMUX_INITIALIZER_UNLOCKED;
+TaskHandle_t canTaskHandle = nullptr;
+bool         canStarted    = false;
+CanIdSnap    canSnaps[MAX_CAN_TRACK_IDS];
+CanLiveState canLive;
+
+// CAN 統計・SD自動ログ状態
+uint32_t canLastSecRx     = 0;
+uint32_t canLastSec420Rx  = 0;
+uint16_t canTotalHz       = 0;
+uint16_t can420Hz         = 0;
+uint16_t lastShownCanHz   = 0xFFFF;
+uint32_t canLogSecWritten = 0;
+bool     canLogHeaderDone = false;
+bool     canHasFuelData   = false;
+
+// 燃料残量 5秒ごとの中央値（メディアン）フィルタ（100msサンプリング × 5秒 = 最大50点）
+static constexpr int      FUEL_MED_MAX_SAMPLES = 64;
+static constexpr uint32_t FUEL_MED_SAMPLE_MS   = 100;
+static constexpr uint32_t FUEL_MED_WINDOW_MS   = 5000;
+float    fuelMedBuf[FUEL_MED_MAX_SAMPLES];
+int      fuelMedCount      = 0;
+uint32_t fuelMedWindowMs   = 0;
+uint32_t fuelMedLastSampMs = 0;
+
+// G-BALL 軌跡リングバッファ
+static constexpr int G_TRAIL_LEN = 22;
+GPoint gTrail[G_TRAIL_LEN];
+int    gTrailHead = 0;
+
+// 画面・設定状態
+Preferences prefs;
+int  currentPage         = 0;     // 0:P1, 1:P2, 2:P3, 3:P4
+int  shiftLimitRpm       = 7200;
+int  brtIdx              = 5;
+int  circuitIdx          = 0;
+int  sessionPresetIdx    = 2;     // 0:10分, 1:15分, 2:20分(初期), 3:30分
+bool demoMode            = false; // 本番デフォルト：CAN モード起動（右上ボタンまたは 'D' で DEMO 切替）
+bool sessionTimerRunning = false; // デフォルトOFF：タップでカウントダウン開始/停止、右上ピルで時間切替、長押しでリセット
+// 4段階安心ランプ状態 (0=BLE WAIT, 1=PC WAIT, 2=ALL OK, 3=REC ON)
+volatile bool bleConnected  = false;
+volatile bool pcConnected   = false;
+volatile bool recActive     = false;
+int           demoLampStep  = 2;
+
+// SD / フォント状態
+fs::FS* sdFs         = nullptr;
+String  sdMountInfo  = "NONE";
+int     vlwFontCount = 0;
+
+// ESP32-P4 PPA ハードウェア回転状態
+#if USE_ESP32P4_PPA
+ppa_client_handle_t ppaSrmClient    = nullptr;
+void*               dsiFrameBuf     = nullptr;
+uint16_t*           ppaAlignedInBuf = nullptr;
+#endif
+bool ppaReady     = false;
+bool ppaEnabled   = false;
+bool ppaRot270    = false;  // シリアル 'O' で 90°/270° 切替テスト
+bool ppaByteSwap  = true;   // シリアル 'B' で byte_swap 切替テスト
+
+// 画面スプライト (PSRAM)
+M5Canvas sprFrame(&M5.Display);
+M5Canvas sprPageCache[NUM_PAGES] = {
+  M5Canvas(&M5.Display), M5Canvas(&M5.Display),
+  M5Canvas(&M5.Display), M5Canvas(&M5.Display)
+};
+M5Canvas sprLedBar(&M5.Display);
+M5Canvas sprIndBar(&M5.Display);
+M5Canvas sprWidget(&M5.Display);
+
+// 部分転送用連続パックバッファ (PSRAM)
+uint16_t* blitPackBuf = nullptr;
+
+// キャッシュ状態
+bool pageCacheDirty[NUM_PAGES] = {true, true, true, true};
+
+// レブリミット案A：スリム赤枠(14px)＋LED帯＋中央バナー(520x136・1発転送)の高速パカパカ
+static constexpr uint32_t REV_FLASH_PPA_MS  = 90;
+static constexpr uint32_t REV_FLASH_SOFT_ON = 140;
+static constexpr uint32_t REV_FLASH_SOFT_OF = 110;
+static constexpr int      REV_BORDER_T      = 14;
+static constexpr int      REV_BANNER_X      = 380;
+static constexpr int      REV_BANNER_Y      = 322;
+static constexpr int      REV_BANNER_W      = 520;
+static constexpr int      REV_BANNER_H      = 136;
+bool     revFlashActive  = false;
+bool     revFlashOn      = false;
+uint32_t lastRevToggleMs = 0;
+
+// 遅延NVS保存タイマー
+bool     nvsSaveDue = false;
+uint32_t nvsSaveMs  = 0;
+
+// 部分更新差分キャッシュ
+int      lastLedLitCount  = -1;
+int      lastSpeedInt     = -999;
+int      lastRpmInt       = -999;
+int      lastRoadTachoRpm = -999;
+int      lastGearInt      = -999;
+int      lastLapCount     = -999;
+int      lastWaterInt     = -999;
+int      lastFuelInt      = -999;
+int      lastLapTimeCs    = -999;
+int      lastDeltaCs      = -999;
+int      lastDeltaFaster  = -1;
+int      lastSessionSec   = -999;
+int      lastSessionState = -1;
+int      lastThrInt       = -999;
+int      lastBrkInt       = -999;
+int      lastBrkPeakInt   = -999;
+int      lastSteerInt     = -999;
+int      lastSteerDrawDeg = -9999;
+int      lastLampState    = -1;
+uint16_t lastLightBits    = 0xFFFF;
+uint16_t lastWarnBits     = 0xFFFF;
+int      lastBattTenth    = -999;
+int      lastAmbInt       = -999;
+uint32_t lastGBallMs      = 0;
+
+// ループ・タイマー管理
+uint32_t lastLoopMs     = 0;
+uint32_t lastRenderMs   = 0;
+uint32_t lastBleTxMs    = 0;
+uint32_t lastCanDumpMs  = 0;
+uint32_t lastTrailMs    = 0;
+
+// タッチスワイプ／長押し検出
+bool     touchTracking  = false;
+int      touchStartX    = 0;
+int      touchStartY    = 0;
+int      touchLastX     = 0;
+int      touchLastY     = 0;
+uint32_t touchStartMs   = 0;
+
+// BLE NUS オブジェクト
+BLEServer*         pBleServer  = nullptr;
+BLECharacteristic* pBleTxChar  = nullptr;
+BLECharacteristic* pBleRxChar  = nullptr;
+String             bleRxBuf    = "";
+
+// シリアル入力バッファ
+String serialRxBuf = "";
+
+// =========================================================================
+// 基本ユーティリティ・カラー判定・効果音・NVS設定管理
+// =========================================================================
+static inline float clampf(float v, float lo, float hi) {
   return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
-static float lerpf(float a, float b, float t) {
-  return a + (b - a) * t;
-}
-static float easeOutCubic(float t) {
-  t = clampf(t, 0.0f, 1.0f);
-  float u = 1.0f - t;
-  return 1.0f - u * u * u;
-}
-static float easeInCubic(float t) {
-  t = clampf(t, 0.0f, 1.0f);
-  return t * t * t;
+
+static inline int clampi(int v, int lo, int hi) {
+  return (v < lo) ? lo : ((v > hi) ? hi : v);
 }
 
-static void formatLapTime(char* buf, size_t len, float sec) {
-  if (sec <= 0.0f || sec > 3599.0f) { snprintf(buf, len, "--'--.--"); return; }
-  int m = (int)(sec / 60.0f);
-  float r = sec - m * 60.0f;
-  int s = (int)r;
-  int h = (int)((r - s) * 100.0f + 0.5f);
-  if (h >= 100) { h -= 100; s++; }
-  if (s >= 60)  { s -= 60; m++; }
-  snprintf(buf, len, "%d'%02d.%02d", m, s, h);
-}
-
-static void formatDelta(char* buf, size_t len, float d) {
-  float ad = fabsf(d);
-  if (ad > 99.99f) ad = 99.99f;
-  snprintf(buf, len, "%s%.2f", (d < 0.0f) ? "-" : "+", ad);
-}
-
-static void beepClick(int freq = 1046, int ms = 35) {
-  M5.Speaker.tone(freq, ms);
-}
-
-// --- 斜体フォント描画ヘルパー（PSRAM上のBarlow VLW優先、未配置時は内蔵斜体へ自動フォールバック） ---
-static void drawItalicText(M5Canvas& c, const char* txt, int x, int y,
-                           float targetPx, uint16_t fg, textdatum_t datum = MC_DATUM) {
-  // 一番小さい文字が読みづらくならないよう最小サイズを底上げ
-  if (targetPx < 17.5f) targetPx = 17.5f;
-
-  c.setTextDatum(datum);
-  c.setTextColor(fg);
-
-  const uint8_t* chosenVlw = nullptr;
-  float basePx = 28.0f;
-
-  if (targetPx >= 86.0f && vlwBuf120) {
-    chosenVlw = vlwBuf120; basePx = 120.0f;
-  } else if (targetPx >= 50.0f && vlwBuf68) {
-    chosenVlw = vlwBuf68;  basePx = 68.0f;
-  } else if (targetPx >= 32.0f && vlwBuf44) {
-    chosenVlw = vlwBuf44;  basePx = 44.0f;
-  } else if (vlwBuf28) {
-    chosenVlw = vlwBuf28;  basePx = 28.0f;
-  }
-
-  if (chosenVlw) {
-    ensureCanvasVlw(c, chosenVlw);
-    float sc = clampf(targetPx / basePx, 0.62f, 1.35f);
-    c.setTextSize(sc, sc);
-    c.drawString(txt, x, y);
-    c.setTextSize(1.0f, 1.0f);
-    return;
-  }
-
-  // VLW未配置時のフォールバック（高解像度DejaVuフォントを等倍ベースで使いギザギザを解消）
-  ensureCanvasVlw(c, nullptr);
-  if (targetPx >= 95.0f) {
-    c.setFont(&fonts::DejaVu72);
-    c.setTextSize(1.45f, 1.45f);
-  } else if (targetPx >= 64.0f) {
-    c.setFont(&fonts::DejaVu72);
-    c.setTextSize(1.0f, 1.0f);
-  } else if (targetPx >= 48.0f) {
-    c.setFont(&fonts::DejaVu56);
-    c.setTextSize(1.0f, 1.0f);
-  } else if (targetPx >= 34.0f) {
-    c.setFont(&fonts::DejaVu40);
-    c.setTextSize(1.0f, 1.0f);
-  } else if (targetPx >= 22.0f) {
-    c.setFont(&fonts::DejaVu24);
-    c.setTextSize(1.0f, 1.0f);
-  } else {
-    c.setFont(&fonts::DejaVu18);
-    c.setTextSize(1.0f, 1.0f);
-  }
-  c.drawString(txt, x, y);
-  c.setTextSize(1.0f, 1.0f);
-}
-
-// 日本語ラベル用ヘルパー (efontJA_24_b)
-static void drawJpText(M5Canvas& c, const char* txt, int x, int y,
-                       float scale, uint16_t fg, textdatum_t datum = ML_DATUM) {
-  ensureCanvasVlw(c, nullptr);
-  c.setTextDatum(datum);
-  c.setTextColor(fg);
-  c.setFont(&fonts::efontJA_24_b);
-  c.setTextSize(scale, scale);
-  c.drawString(txt, x, y);
-  c.setTextSize(1.0f, 1.0f);
-}
-
-// --- パーツごとの分解・収束オフセット計算（Arduino IDE自動プロトタイプ対策済み） ---
-static bool calcPartOffset(int pageId, float ex, float ey, int staggerMs, int& outDx, int& outDy) {
-  outDx = 0;
-  outDy = 0;
-  if (!isTransitioning) {
-    return (pageId == currentPage);
-  }
-  if (transPhase == 0 && pageId == transFromPage && transFromPage != transToPage) {
-    // 前半 (0 .. TRANS_LEAVE_MS): 中央から四方 (ex, ey) へ放射状に分散して退場
-    // 初回フレームから即座に動きが見えるよう +35ms の初速を与える
-    uint32_t pe = (millis() - transPhaseStartMs) + 35;
-    float start = staggerMs * 0.35f;
-    float dur   = max(80.0f, (float)TRANS_LEAVE_MS - start);
-    float t     = clampf(((float)pe - start) / dur, 0.0f, 1.0f);
-    if (t >= 1.0f) return false;
-    float e = t * t; // 加速しながら四方へ飛び散る
-    outDx = (int)(ex * e);
-    outDy = (int)(ey * e);
-    return true;
-  }
-  if (transPhase == 1 && pageId == transToPage) {
-    // 後半 (0 .. TRANS_ENTER_MS): 四方 (ex, ey) → 中央 (0, 0) へ収束して合体
-    uint32_t pe = millis() - transPhaseStartMs;
-    float start = staggerMs * 0.35f;
-    if ((float)pe < start) return false;
-    float dur   = max(90.0f, (float)TRANS_ENTER_MS - start);
-    float t     = clampf(((float)pe - start) / dur, 0.0f, 1.0f);
-    float e     = easeOutCubic(t); // 外から勢いよく飛び込んで中央でピタッと減速着地
-    outDx = (int)(ex * (1.0f - e));
-    outDy = (int)(ey * (1.0f - e));
-    return true;
-  }
-  return false;
-}
-
-// --- NVS 設定保存 / 読み込み ---
-static void saveSettings() {
-  prefs.begin("dash38", false);
-  prefs.putInt("shift", shiftLimitRpm);
-  prefs.putInt("brt", brightnessPct);
-  prefs.putInt("trk", circuitIdx);
-  prefs.putInt("page", currentPage);
-  prefs.end();
-}
-
-static void loadSettings() {
-  prefs.begin("dash38", true);
-  shiftLimitRpm = prefs.getInt("shift", 7000);
-  brightnessPct = prefs.getInt("brt", 85);
-  circuitIdx    = prefs.getInt("trk", 0);
-  currentPage   = prefs.getInt("page", 0);
-  prefs.end();
-  shiftLimitRpm = (int)clampf(shiftLimitRpm, 3000, 9000);
-  brightnessPct = (int)clampf(brightnessPct, 15, 100);
-  if (circuitIdx < 0 || circuitIdx >= CIRCUIT_COUNT) circuitIdx = 0;
-  if (currentPage < 0 || currentPage > 3) currentPage = 0;
-}
-
-// --- サーキット背景透かし＆カーボンキャッシュ再構築 ---
-static void drawCircuitWatermark(M5Canvas& c, int idx, uint16_t col) {
-  switch (idx % CIRCUIT_COUNT) {
-    case 0: // SODEGAURA
-      c.drawWideLine(200, 520, 920, 520, 9, col);
-      c.drawWideLine(920, 520, 1040, 390, 9, col);
-      c.drawWideLine(1040, 390, 930, 275, 9, col);
-      c.drawWideLine(930, 275, 650, 240, 9, col);
-      c.drawWideLine(650, 240, 520, 165, 9, col);
-      c.drawWideLine(520, 165, 250, 210, 9, col);
-      c.drawWideLine(250, 210, 200, 520, 9, col);
-      break;
-    case 1: // FSW
-      c.drawWideLine(160, 220, 1060, 220, 9, col);
-      c.drawWideLine(1060, 220, 1110, 340, 9, col);
-      c.drawWideLine(1110, 340, 760, 355, 9, col);
-      c.drawWideLine(760, 355, 780, 540, 9, col);
-      c.drawWideLine(780, 540, 480, 570, 9, col);
-      c.drawWideLine(480, 570, 220, 480, 9, col);
-      c.drawWideLine(220, 480, 160, 220, 9, col);
-      break;
-    case 2: // TC2000
-      c.drawWideLine(240, 240, 920, 200, 9, col);
-      c.drawWideLine(920, 200, 1030, 380, 9, col);
-      c.drawWideLine(1030, 380, 720, 405, 9, col);
-      c.drawWideLine(720, 405, 980, 535, 9, col);
-      c.drawWideLine(980, 535, 270, 540, 9, col);
-      c.drawWideLine(270, 540, 240, 240, 9, col);
-      break;
-    default:
-      c.drawWideLine(230, 200, 960, 190, 9, col);
-      c.drawWideLine(960, 190, 1050, 350, 9, col);
-      c.drawWideLine(1050, 350, 880, 530, 9, col);
-      c.drawWideLine(880, 530, 250, 510, 9, col);
-      c.drawWideLine(250, 510, 230, 200, 9, col);
-      break;
+static inline const char* gearToStr(int g) {
+  switch (g) {
+    case 0:  return "N";
+    case 1:  return "1";
+    case 2:  return "2";
+    case 3:  return "3";
+    case 4:  return "4";
+    case 5:  return "5";
+    case 6:  return "6";
+    default: return "R";
   }
 }
 
-static void rebuildCarbonCache() {
-  sprCarbonBg.fillSprite(COL_BG);
-  for (int x = -720; x < 1280; x += 8) {
-    sprCarbonBg.drawLine(x, 0, x + 720, 720, COL_CARBON_A);
+static void formatLapTimePrime(float sec, char* out, size_t outSz) {
+  if (!out || outSz == 0) return;
+  if (sec < 0.0f) sec = 0.0f;
+  int totalCs = (int)roundf(sec * 100.0f);
+  int mins    = totalCs / 6000;
+  int secs    = (totalCs / 100) % 60;
+  int cs      = totalCs % 100;
+  snprintf(out, outSz, "%d'%02d.%02d", mins, secs, cs);
+}
+
+static inline int getEffectiveLampState() {
+  if (bleConnected) {
+    if (recActive)   return 3; // REC ON
+    if (pcConnected) return 2; // ALL OK
+    return 1;                  // PC WAIT
   }
-  drawCircuitWatermark(sprCarbonBg, circuitIdx, 0x0947);
+  return demoMode ? demoLampStep : 0; // BLE WAIT
 }
 
-// --- P4 ホワイトタコメーター角度計算 (HTMLと完全一致) ---
-// 0=90°(真下6時), 5=180°(9時), 8=270°(真上12時), 10=330°(2時)
-static float rpmToLfaDeg(float rpmK) {
-  rpmK = clampf(rpmK, 0.0f, 10.0f);
-  if (rpmK <= 5.0f) return 90.0f + (rpmK / 5.0f) * 90.0f;
-  if (rpmK <= 8.0f) return 180.0f + ((rpmK - 5.0f) / 3.0f) * 90.0f;
-  return 270.0f + ((rpmK - 8.0f) / 2.0f) * 60.0f;
+static inline uint16_t getWaterColor(float tempC, bool enableAlert) {
+  if (!enableAlert) return COL_CYAN;
+  if (tempC >= WATER_HOT_C) return COL_RED_BRIGHT;
+  if (tempC < WATER_COLD_C) return COL_CYAN;
+  return COL_GREEN;
 }
 
-// --- P4 ホワイトタコメーター静的文字盤キャッシュ (620x620・アンチエイリアス円) ---
-static void rebuildTachoCache() {
-  const int cx = 310;
-  const int cy = 310;
-  const int radius = 279;
+static inline uint16_t getFuelColor(float pct, bool enableAlert) {
+  if (!enableAlert) return COL_CYAN;
+  if (pct <= FUEL_LOW_PCT) return COL_AMBER;
+  return COL_GREEN;
+}
 
-  sprTachoBg.fillSprite(COL_BLACK);
+static void playToneTap()  { M5.Speaker.tone(1800, 22); }
+static void playToneUp()   { M5.Speaker.tone(2400, 32); }
+static void playToneDown() { M5.Speaker.tone(1400, 32); }
+static void playToneMode() { M5.Speaker.tone(2000, 55); }
 
-  // 3Dメタリックベゼルリング
-  sprTachoBg.fillSmoothCircle(cx, cy, radius, 0x0842);
-  sprTachoBg.fillArc(cx, cy, radius - 6,  radius - 1,  0, 360, 0xE73C);
-  sprTachoBg.fillArc(cx, cy, radius - 14, radius - 6,  0, 360, 0x6B8E);
-  sprTachoBg.fillArc(cx, cy, radius - 22, radius - 14, 0, 360, 0x18E5);
+// 燃料残量 5秒中央値フィルタの初期化・計算ヘルパー
+static void resetFuelMedianFilter(uint32_t nowMs) {
+  fuelMedCount      = 0;
+  fuelMedWindowMs   = nowMs;
+  fuelMedLastSampMs = nowMs;
+}
 
-  // 内側ホワイト文字盤
-  sprTachoBg.fillSmoothCircle(cx, cy, radius - 22, COL_OFFWHITE);
-
-  // 設定REV連動のレッドゾーン（3.0k〜9.5kから10.0kまで）
-  float redStartK = clampf(shiftLimitRpm / 1000.0f, 3.0f, 9.5f);
-  float angRed0 = rpmToLfaDeg(redStartK);
-  float angRed1 = rpmToLfaDeg(10.0f);
-  sprTachoBg.fillArc(cx, cy, 174, radius - 22, angRed0, angRed1, COL_RED);
-
-  // 目盛り＆38px数字 (0〜10, 0.5刻み)
-  for (int half = 0; half <= 20; half++) {
-    float r = half * 0.5f;
-    float deg = rpmToLfaDeg(r);
-    float rad = deg * DEG_TO_RAD;
-    bool isMajor = (half % 2 == 0);
-    float outerR = radius - 24;
-    float innerR = outerR - (isMajor ? 22 : 12);
-    uint16_t tCol = (r >= redStartK) ? COL_WHITE : 0x0863;
-
-    int x1 = cx + (int)(cosf(rad) * outerR);
-    int y1 = cy + (int)(sinf(rad) * outerR);
-    int x2 = cx + (int)(cosf(rad) * innerR);
-    int y2 = cy + (int)(sinf(rad) * innerR);
-    sprTachoBg.drawWideLine(x1, y1, x2, y2, isMajor ? 4 : 2, tCol);
-
-    if (isMajor) {
-      float textR = innerR - 30;
-      int tx = cx + (int)(cosf(rad) * textR);
-      int ty = cy + (int)(sinf(rad) * textR);
-      char nb[4];
-      snprintf(nb, sizeof(nb), "%d", (int)r);
-
-      // レッドゾーン及び赤白境界の数字には2pxの黒縁取りを付けてくっきり読めるようにする
-      if (r >= redStartK - 0.5f) {
-        static const int8_t ox[8] = {-2, 2, 0, 0, -2, 2, -2, 2};
-        static const int8_t oy[8] = {0, 0, -2, 2, -2, -2, 2, 2};
-        for (int k = 0; k < 8; k++) {
-          drawItalicText(sprTachoBg, nb, tx + ox[k], ty + oy[k], 38.0f, COL_BLACK, MC_DATUM);
-        }
-        drawItalicText(sprTachoBg, nb, tx, ty, 38.0f, COL_WHITE, MC_DATUM);
-      } else {
-        drawItalicText(sprTachoBg, nb, tx, ty, 38.0f, tCol, MC_DATUM);
-      }
+static float computeFuelMedian(const float* src, int count) {
+  if (count <= 0) return telem.fuelPct;
+  float tmp[FUEL_MED_MAX_SAMPLES];
+  int n = clampi(count, 1, FUEL_MED_MAX_SAMPLES);
+  memcpy(tmp, src, (size_t)n * sizeof(float));
+  // 挿入ソート（n <= 64 なので数usで完了）
+  for (int i = 1; i < n; i++) {
+    float key = tmp[i];
+    int j = i - 1;
+    while (j >= 0 && tmp[j] > key) {
+      tmp[j + 1] = tmp[j];
+      j--;
     }
+    tmp[j + 1] = key;
   }
-
-  // 中央ブラックLCDコア枠 (半径176px)
-  sprTachoBg.fillSmoothCircle(cx, cy, 176, COL_BLACK);
-  sprTachoBg.drawCircle(cx, cy, 176, 0x296A);
-  sprTachoBg.drawCircle(cx, cy, 175, 0x18E5);
-}
-
-// --- ページ切り替え開始（PSRAMキャッシュを使った爆速分解＆収束） ---
-static void drawPageP1(M5Canvas& c, int topY);
-static void drawPageP2(M5Canvas& c, int topY);
-static void drawPageP3(M5Canvas& c, int topY);
-static void drawPageP4(M5Canvas& c, bool isRevLimit);
-static void drawShiftAndCtrlHeader(M5Canvas& c, bool isRevLimit);
-
-static void renderPageToCanvas(M5Canvas& dst, int pid, bool isRevLimit) {
-  int topY = (pid == 3) ? 0 : 86;
-  if (pid == 3) {
-    dst.fillSprite(COL_BLACK);
-  } else {
-    memcpy(dst.getBuffer(), sprCarbonBg.getBuffer(), 1280 * 720 * 2);
-  }
-  bool savedTrans = isTransitioning;
-  int  savedPage  = currentPage;
-  float savedPillX = tabPillX;
-  float savedPillW = tabPillW;
-  static const int tabX[4] = {14, 134, 256, 376};
-  static const int tabW[4] = {116, 118, 116, 118};
-
-  isTransitioning = false;
-  currentPage     = pid;
-  tabPillX        = (float)tabX[pid];
-  tabPillW        = (float)tabW[pid];
-  if (pid == 0)      drawPageP1(dst, topY);
-  else if (pid == 1) drawPageP2(dst, topY);
-  else if (pid == 2) drawPageP3(dst, topY);
-  else if (pid == 3) drawPageP4(dst, isRevLimit);
-  if (pid != 3) {
-    float savedHdr = headerVis;
-    headerVis = 1.0f;
-    drawShiftAndCtrlHeader(dst, isRevLimit);
-    headerVis = savedHdr;
-  }
-  isTransitioning = savedTrans;
-  currentPage     = savedPage;
-  tabPillX        = savedPillX;
-  tabPillW        = savedPillW;
-}
-
-static void markAllPageCachesDirty() {
-  for (int i = 0; i < 4; i++) pageCacheDirty[i] = true;
-}
-
-static void ensurePageCache(int pid, bool isRevLimit) {
-  if (pid < 0 || pid > 3) return;
-  if (pageCacheDirty[pid]) {
-    renderPageToCanvas(sprPageCache[pid], pid, isRevLimit);
-    pageCacheDirty[pid] = false;
-  }
-}
-
-// 超高速（1フレーム数ms・PSRAMダブルバッファ合成）で中央から四方へ分散／四方から中央へ収束するパーツ定義
-struct TransPartDef {
-  int x, y, w, h;
-  int ex, ey;
-  int stagger;
-};
-
-// PSRAMキャッシュ(src)の指定矩形を、オフセット(dx, dy)付きで作業フレーム(dst)へ行単位memcpyで超高速合成
-static void blitCacheRectToFrame(M5Canvas& src, M5Canvas& dst,
-                                 int sx, int sy, int w, int h,
-                                 int dx, int dy, int minY) {
-  int dstX0 = sx + dx;
-  int dstY0 = sy + dy;
-  int dstX1 = dstX0 + w;
-  int dstY1 = dstY0 + h;
-
-  int cX0 = max(0, dstX0);
-  int cY0 = max(minY, dstY0);
-  int cX1 = min(1280, dstX1);
-  int cY1 = min(720, dstY1);
-  if (cX1 <= cX0 || cY1 <= cY0) return;
-
-  int copyW = cX1 - cX0;
-  int copyH = cY1 - cY0;
-  int srcX0 = sx + (cX0 - dstX0);
-  int srcY0 = sy + (cY0 - dstY0);
-
-  const uint16_t* sBuf = (const uint16_t*)src.getBuffer();
-  uint16_t*       dBuf = (uint16_t*)dst.getBuffer();
-  if (!sBuf || !dBuf) return;
-
-  size_t rowBytes = (size_t)copyW * 2;
-  for (int row = 0; row < copyH; row++) {
-    memcpy(dBuf + (cY0 + row) * 1280 + cX0,
-           sBuf + (srcY0 + row) * 1280 + srcX0,
-           rowBytes);
-  }
-}
-
-// 90度回転(setRotation(3))時のPSRAMキャッシュミスを劇的に抑える128x32タイル分割高速転送
-// （1タイル＝8KBでESP32-P4のL1キャッシュに完全収容され、全画面転送が大幅に高速化）
-static void pushFrameTiled(M5Canvas& src, int minY) {
-  M5.Display.startWrite();
-  const int TW = 128;
-  const int TH = 32;
-  for (int ty = minY; ty < 720; ty += TH) {
-    int th = min(TH, 720 - ty);
-    for (int tx = 0; tx < 1280; tx += TW) {
-      int tw = min(TW, 1280 - tx);
-      M5.Display.setClipRect(tx, ty, tw, th);
-      src.pushSprite(0, 0);
-    }
-  }
-  M5.Display.clearClipRect();
-  M5.Display.endWrite();
-}
-
-// 中身入りのまま全パーツを画面中心(640,360)から四方八方へ大きく分散／四方八方から中央へ収束合成
-static void drawTransitionAnimatedFrame(int pid, uint16_t bgCol, bool forceLand) {
-  // P1: 10パーツ（右のセクターボードも上・中・下の3ブロックに分けて右上・右・右下へ放射状に飛ばす）
-  static const TransPartDef p1Defs[10] = {
-    { 10,  96, 202, 190, -460, -280,  0}, // LAP (左上)
-    {222,  96, 413, 190, -160, -340, 12}, // SPEED (真上やや左)
-    { 10, 296, 360, 262, -500,   10, 20}, // LAP TIMER (真左)
-    {380, 296, 255, 262, -140,  110, 28}, // BEST DELTA (左下中央)
-    { 10, 568, 201, 142, -440,  300, 16}, // WATER (左下)
-    {221, 568, 201, 142, -180,  330, 24}, // SESSION (真下やや左)
-    {432, 568, 203, 142,  -20,  340, 32}, // CLOCK/FUEL (真下)
-    {645,  96, 625, 234,  460, -280,  8}, // SECTOR 上段: HEADER+S3+S2 (右上)
-    {645, 330, 625, 182,  540,    0, 20}, // SECTOR 中段: S1+LAST (真右)
-    {645, 512, 625, 198,  460,  280, 30}  // SECTOR 下段: BEST+OPT (右下)
-  };
-  // P2: 6パーツ（左タイミング3分割＋右G-BALL3分割で四方八方へ放射状分散）
-  static const TransPartDef p2Defs[6] = {
-    { 10,  96, 625, 192, -440, -280,  0}, // TIMING 上 (左上)
-    { 10, 288, 625, 260, -520,    0, 18}, // TIMING 中 (真左)
-    { 10, 548, 625, 162, -440,  280, 32}, // TIMING 下 (左下)
-    {645,  96, 625,  60,  400, -300,  8}, // G-BALL ヘッダー (右上)
-    {645, 156, 625, 474,  520,    0, 18}, // G-BALL 本体 (真右)
-    {645, 630, 625,  80,  400,  300, 32}  // G-BALL 下部バー (右下)
-  };
-  // P3: 6パーツ（上段3枚は左上・真上・右上、下段はステアリング左下・BRAKE真下・THROTTLE右下）
-  static const TransPartDef p3Defs[6] = {
-    { 10,  96, 413,  92, -440, -290,  0}, // TOP LEFT (左上)
-    {433,  96, 520,  92,    0, -340, 12}, // TOP MID (真上)
-    {963,  96, 307,  92,  440, -290, 24}, // TOP RIGHT (右上)
-    { 10, 198, 518, 512, -480,  260, 16}, // STEER & G-BALL (左下)
-    {538, 198, 366, 512,  100,  360, 26}, // BRAKE (真下)
-    {904, 198, 366, 512,  480,  260, 36}  // THROTTLE (右下)
-  };
-  // P4: 4象限（左上・左下・右上・右下の4方向へパッと割れて、四方から中央へピタッと合体）
-  static const TransPartDef p4Defs[4] = {
-    {  0,   0, 556, 360, -460, -260,  8}, // 左上: OUTSIDE + メニュー上
-    {  0, 360, 556, 360, -460,  260, 22}, // 左下: メニュー下 + 時計
-    {556,   0, 724, 360,  460, -260,  0}, // 右上: 水温アーク + タコ上半分
-    {556, 360, 724, 360,  460,  260, 16}  // 右下: 燃料アーク + タコ下半分
-  };
-
-  const TransPartDef* defs = p1Defs;
-  int cnt = 10;
-  if (pid == 1)      { defs = p2Defs; cnt = 6; }
-  else if (pid == 2) { defs = p3Defs; cnt = 6; }
-  else if (pid == 3) { defs = p4Defs; cnt = 4; }
-
-  bool keepHeader = (transFromPage != 3 && transToPage != 3);
-  int  minY       = keepHeader ? 86 : 0;
-
-  // 1) 最終着地フレームはキャッシュをそのままピタッとタイル高速転送して完了（後追い更新ゼロ）
-  if (forceLand) {
-    pushFrameTiled(sprPageCache[pid], minY);
-    return;
-  }
-
-  // 2) PSRAM上の sprFrame へ背景クリア＋全パーツをmemcpyで超高速合成（チラつき・残像ゼロ）
-  uint16_t* fBuf = (uint16_t*)sprFrame.getBuffer();
-  if (fBuf) {
-    if (bgCol == 0) {
-      memset(fBuf + minY * 1280, 0, (size_t)(720 - minY) * 1280 * 2);
-    } else {
-      uint32_t pair = ((uint32_t)bgCol << 16) | bgCol;
-      uint32_t* p32 = (uint32_t*)(fBuf + minY * 1280);
-      size_t cnt32  = (size_t)(720 - minY) * 640;
-      for (size_t i = 0; i < cnt32; i++) p32[i] = pair;
-    }
-  }
-  for (int i = 0; i < cnt; i++) {
-    int dx = 0, dy = 0;
-    if (calcPartOffset(pid, (float)defs[i].ex, (float)defs[i].ey, defs[i].stagger, dx, dy)) {
-      blitCacheRectToFrame(sprPageCache[pid], sprFrame,
-                           defs[i].x, defs[i].y, defs[i].w, defs[i].h,
-                           dx, dy, minY);
-    }
-  }
-
-  // 3) 合成済みフレームをキャッシュ最適タイル転送で高速表示
-  pushFrameTiled(sprFrame, minY);
+  if (n & 1) return tmp[n / 2];
+  return (tmp[n / 2 - 1] + tmp[n / 2]) * 0.5f;
 }
 
 static void resetPartialCaches() {
-  lastDrawnLedCnt = -99;
-  lastP1Speed = lastP1Rpm = lastP1Lap10 = -1;
-  lastP1Delta100 = -9999;
-  lastP1DeltaFast = -1;
-  lastP4Speed = lastP4RpmStep = -1;
-  lastP4Gear = -99;
-  lastP4NeedleDeg = -999.0f;
-  lastP3BrakeFill = lastP3BrakePeak = lastP3ThrFill = -1;
-  lastP3BrakePct = lastP3ThrPct = lastP3Speed = -1;
-  lastP3Gear = -99;
-  lastP3SteerDeg = -999.0f;
+  lastLedLitCount  = -1;
+  lastSpeedInt     = -999;
+  lastRpmInt       = -999;
+  lastRoadTachoRpm = -999;
+  lastGearInt      = -999;
+  lastLapCount     = -999;
+  lastWaterInt     = -999;
+  lastFuelInt      = -999;
+  lastLapTimeCs    = -999;
+  lastDeltaCs      = -999;
+  lastDeltaFaster  = -1;
+  lastSessionSec   = -999;
+  lastSessionState = -1;
+  lastThrInt       = -999;
+  lastBrkInt       = -999;
+  lastBrkPeakInt   = -999;
+  lastSteerInt     = -999;
+  lastSteerDrawDeg = -9999;
+  lastLampState    = -1;
+  lastLightBits    = 0xFFFF;
+  lastWarnBits     = 0xFFFF;
+  lastBattTenth    = -999;
+  lastAmbInt       = -999;
+  lastGBallMs      = 0;
+}
+
+static void resetBodyWidgetCachesOnly() {
+  lastSpeedInt     = -999;
+  lastRpmInt       = -999;
+  lastRoadTachoRpm = -999;
+  lastGearInt      = -999;
+  lastLapCount     = -999;
+  lastWaterInt     = -999;
+  lastFuelInt      = -999;
+  lastLapTimeCs    = -999;
+  lastDeltaCs      = -999;
+  lastDeltaFaster  = -1;
+  lastSessionSec   = -999;
+  lastSessionState = -1;
+  lastThrInt       = -999;
+  lastBrkInt       = -999;
+  lastBrkPeakInt   = -999;
+  lastSteerInt     = -999;
+  lastSteerDrawDeg = -9999;
+  lastBattTenth    = -999;
+  lastAmbInt       = -999;
+  lastGBallMs      = 0;
+}
+
+static void loadSettings() {
+  if (prefs.begin("38dash", true)) {
+    currentPage      = clampi(prefs.getInt("page",  0),    0, NUM_PAGES - 1);
+    shiftLimitRpm    = clampi(prefs.getInt("shift", 7200), 5000, 8600);
+    brtIdx = clampi(prefs.getInt("brt", 2), 0, BRT_COUNT - 1);
+    circuitIdx       = clampi(prefs.getInt("trk",   0),    0, 3);
+    sessionPresetIdx = clampi(prefs.getInt("stmr",  2),    0, 3);
+    prefs.end();
+  }
+  telem.sessionSec = (float)(SESSION_PRESET_MIN[sessionPresetIdx] * 60);
+}
+
+static void scheduleNvsSave() {
+  nvsSaveDue = true;
+  nvsSaveMs  = millis() + 2000;
+}
+
+static void processDeferredTasks(uint32_t nowMs) {
+  if (nvsSaveDue && (int32_t)(nowMs - nvsSaveMs) >= 0) {
+    nvsSaveDue = false;
+    if (prefs.begin("38dash", false)) {
+      prefs.putInt("page",  currentPage);
+      prefs.putInt("shift", shiftLimitRpm);
+      prefs.putInt("brt",   brtIdx);
+      prefs.putInt("trk",   circuitIdx);
+      prefs.putInt("stmr",  sessionPresetIdx);
+      prefs.end();
+    }
+  }
+}
+
+// =========================================================================
+// ESP32-P4 PPA ハードウェア90度回転ブリッジ（安全64Bアラインバッファ経由）
+// =========================================================================
+static bool initPpaDisplayBridge() {
+  ppaReady = false;
+#if USE_ESP32P4_PPA
+  auto* panel = static_cast<lgfx::Panel_DSI*>(M5.Display.getPanel());
+  if (!panel) {
+    Serial.println("[PPA] Panel_DSI pointer is null");
+    return false;
+  }
+  dsiFrameBuf = panel->config_detail().buffer;
+  if (!dsiFrameBuf) {
+    Serial.println("[PPA] DSI frame buffer is null");
+    return false;
+  }
+
+  const size_t frameBytes = (size_t)SCR_W * SCR_H * sizeof(uint16_t);
+  if (!ppaAlignedInBuf) {
+    ppaAlignedInBuf = (uint16_t*)heap_caps_aligned_alloc(64, frameBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  }
+  if (!ppaAlignedInBuf) {
+    Serial.println("[PPA] Failed to alloc 64B-aligned input buffer");
+    return false;
+  }
+
+  if (!ppaSrmClient) {
+    ppa_client_config_t cfg = {};
+    cfg.oper_type             = PPA_OPERATION_SRM;
+    cfg.max_pending_trans_num = 1;
+    cfg.data_burst_length     = PPA_DATA_BURST_LENGTH_128;
+    esp_err_t err = ppa_register_client(&cfg, &ppaSrmClient);
+    if (err != ESP_OK) {
+      Serial.printf("[PPA] ppa_register_client failed: %d\n", (int)err);
+      ppaSrmClient = nullptr;
+      return false;
+    }
+  }
+
+  ppaReady = true;
+  Serial.printf("[PPA] Hardware 90deg Rotation Ready! fb=%p in=%p (cache_msync=%d)\n",
+                dsiFrameBuf, ppaAlignedInBuf, HAS_ESP_CACHE_MSYNC);
+  return true;
+#else
+  Serial.println("[PPA] Not available in this build environment");
+  return false;
+#endif
+}
+
+static void pushFullFrameFast(M5Canvas& src) {
+#if USE_ESP32P4_PPA
+  if (ppaReady && ppaEnabled && ppaSrmClient && dsiFrameBuf && ppaAlignedInBuf) {
+    void* rawSrc = src.getBuffer();
+    if (rawSrc) {
+      const size_t frameBytes = (size_t)SCR_W * SCR_H * sizeof(uint16_t);
+      memcpy(ppaAlignedInBuf, rawSrc, frameBytes);
+#if HAS_ESP_CACHE_MSYNC
+      esp_cache_msync(ppaAlignedInBuf, frameBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+#endif
+      ppa_srm_oper_config_t srm = {};
+      srm.in.buffer         = ppaAlignedInBuf;
+      srm.in.pic_w          = SCR_W;
+      srm.in.pic_h          = SCR_H;
+      srm.in.block_w        = SCR_W;
+      srm.in.block_h        = SCR_H;
+      srm.in.block_offset_x = 0;
+      srm.in.block_offset_y = 0;
+      srm.in.srm_cm         = PPA_SRM_COLOR_MODE_RGB565;
+
+      srm.out.buffer         = dsiFrameBuf;
+      srm.out.buffer_size    = frameBytes;
+      srm.out.pic_w          = SCR_H; // 物理縦向き 720
+      srm.out.pic_h          = SCR_W; // 物理縦向き 1280
+      srm.out.block_offset_x = 0;
+      srm.out.block_offset_y = 0;
+      srm.out.srm_cm         = PPA_SRM_COLOR_MODE_RGB565;
+
+      srm.rotation_angle = ppaRot270 ? PPA_SRM_ROTATION_ANGLE_270 : PPA_SRM_ROTATION_ANGLE_90;
+      srm.scale_x        = 1.0f;
+      srm.scale_y        = 1.0f;
+      srm.rgb_swap       = false;
+      srm.byte_swap      = ppaByteSwap;
+      srm.mode           = PPA_TRANS_MODE_BLOCKING;
+
+      if (ppa_do_scale_rotate_mirror(ppaSrmClient, &srm) == ESP_OK) {
+        return;
+      }
+    }
+  }
+#endif
+  M5.Display.waitDMA();
+  src.pushSprite(0, 0);
+  M5.Display.waitDMA();
+}
+
+// =========================================================================
+// VLW 11スロットロード ＆ キャンバス別キャッシュ付き高速描画（桁変動サイズ固定対応）
+// =========================================================================
+static int getCanvasFontStateIdx(M5Canvas& c) {
+  for (int i = 0; i < MAX_CANVAS_FONT_STATES; i++) {
+    if (canvasFontStates[i].canvas == &c) return i;
+  }
+  for (int i = 0; i < MAX_CANVAS_FONT_STATES; i++) {
+    if (canvasFontStates[i].canvas == nullptr) {
+      canvasFontStates[i].canvas = &c;
+      canvasFontStates[i].slot   = -1;
+      return i;
+    }
+  }
+  return 0;
+}
+
+static void ensureCanvasVlwSlot(M5Canvas& c, int slot) {
+  int idx = getCanvasFontStateIdx(c);
+  if (canvasFontStates[idx].slot == slot) return;
+  if (canvasFontStates[idx].slot >= 0) {
+    c.unloadFont();
+    canvasFontStates[idx].slot = -1;
+  }
+  if (slot >= 0 && slot < NUM_VLW_SLOTS && vlwFonts[slot].loaded) {
+    c.loadFont(vlwFonts[slot].data);
+    canvasFontStates[idx].slot = slot;
+  }
+}
+
+static void loadPinpointVlwFonts() {
+  vlwFontCount = 0;
+  if (!sdFs) return;
+  for (int i = 0; i < NUM_VLW_SLOTS; i++) {
+    vlwFonts[i].pxSize = VLW_TARGET_SIZES[i];
+    if (!sdFs->exists(VLW_PATHS[i])) continue;
+    File f = sdFs->open(VLW_PATHS[i], FILE_READ);
+    if (!f) continue;
+    size_t sz = f.size();
+    if (sz > 1024 && sz < 4 * 1024 * 1024) {
+      uint8_t* buf = (uint8_t*)ps_malloc(sz);
+      if (buf) {
+        size_t rd = f.read(buf, sz);
+        if (rd == sz) {
+          vlwFonts[i].data   = buf;
+          vlwFonts[i].len    = sz;
+          vlwFonts[i].loaded = true;
+          vlwFontCount++;
+
+          sprFrame.loadFont(buf);
+          sprFrame.setTextSize(1.0f, 1.0f);
+          vlwFonts[i].digitW   = sprFrame.textWidth("8");
+          vlwFonts[i].avgCharW = sprFrame.textWidth("0123456789") / 10;
+          if (vlwFonts[i].avgCharW < 4) vlwFonts[i].avgCharW = vlwFonts[i].digitW;
+          vlwFonts[i].lineH    = sprFrame.fontHeight();
+          sprFrame.unloadFont();
+
+          Serial.printf("[FONT] Loaded %s (%uB, digitW=%d, h=%d)\n",
+                        VLW_PATHS[i], (unsigned)sz, vlwFonts[i].digitW, vlwFonts[i].lineH);
+        } else {
+          free(buf);
+        }
+      }
+    }
+    f.close();
+  }
+}
+
+static void drawFittedItalicText(M5Canvas& c, const char* txt, int x, int y,
+                                 float maxPx, int maxW, uint16_t col, lgfx::textdatum_t datum,
+                                 int maxH = 0, const char* refTxt = nullptr) {
+  if (!txt || !txt[0]) return;
+  const char* measureTxt = (refTxt && refTxt[0]) ? refTxt : txt;
+  int mLen = (int)strlen(measureTxt);
+
+  int bestIdx = -1;
+  for (int i = NUM_VLW_SLOTS - 1; i >= 0; i--) {
+    if (vlwFonts[i].loaded && (float)vlwFonts[i].pxSize <= maxPx + 2.0f) {
+      bestIdx = i;
+      break;
+    }
+  }
+
+  for (int i = bestIdx; i >= 0; i--) {
+    if (!vlwFonts[i].loaded) continue;
+    if (maxH > 0 && vlwFonts[i].lineH > maxH) continue;
+    if (maxW > 0 && vlwFonts[i].avgCharW > 0 && (mLen * vlwFonts[i].avgCharW) > (int)(maxW * 1.25f)) continue;
+
+    ensureCanvasVlwSlot(c, i);
+    c.setTextSize(1.0f, 1.0f);
+    int tw = (maxW > 0) ? c.textWidth(measureTxt) : 0;
+    if (maxW <= 0 || tw <= maxW) {
+      c.setTextDatum(datum);
+      c.setTextColor(col);
+      c.drawString(txt, x, y);
+      return;
+    }
+  }
+
+  ensureCanvasVlwSlot(c, -1);
+  const lgfx::IFont* font = &fonts::FreeSansBoldOblique12pt7b;
+  float baseH = 22.0f;
+  if (maxPx <= 16.0f) {
+    font  = &fonts::FreeSansBoldOblique9pt7b;
+    baseH = 16.0f;
+  } else if (maxPx <= 26.0f) {
+    font  = &fonts::FreeSansBoldOblique12pt7b;
+    baseH = 22.0f;
+  } else if (maxPx <= 40.0f) {
+    font  = &fonts::FreeSansBoldOblique18pt7b;
+    baseH = 33.0f;
+  } else {
+    font  = &fonts::FreeSansBoldOblique24pt7b;
+    baseH = 44.0f;
+  }
+
+  float scale = clampf(maxPx / baseH, 0.50f, 4.2f);
+  c.setFont(font);
+  c.setTextSize(scale, scale);
+  if (maxW > 0) {
+    int tw = c.textWidth(measureTxt);
+    if (tw > maxW && tw > 0) {
+      float shrink = (float)maxW / (float)tw;
+      scale = clampf(scale * shrink, 0.42f, 4.2f);
+      c.setTextSize(scale, scale);
+    }
+  }
+  if (maxH > 0) {
+    int th = c.fontHeight();
+    if (th > maxH && th > 0) {
+      float shrink = (float)maxH / (float)th;
+      scale = clampf(scale * shrink, 0.42f, 4.2f);
+      c.setTextSize(scale, scale);
+    }
+  }
+  c.setTextDatum(datum);
+  c.setTextColor(col);
+  c.drawString(txt, x, y);
+  c.setTextSize(1.0f, 1.0f);
+}
+
+static inline void drawItalicText(M5Canvas& c, const char* txt, int x, int y,
+                                  float pxSize, uint16_t col, lgfx::textdatum_t datum) {
+  drawFittedItalicText(c, txt, x, y, pxSize, 0, col, datum);
+}
+
+static void drawCardSolid(M5Canvas& c, int x, int y, int w, int h,
+                          uint16_t bgCol, uint16_t borderCol, int r, bool revFlash) {
+  uint16_t fill = revFlash ? COL_RED_DARK : bgCol;
+  uint16_t bd   = revFlash ? COL_RED_BRIGHT : borderCol;
+  c.fillRoundRect(x, y, w, h, r, fill);
+  c.drawRoundRect(x, y, w, h, r, bd);
+}
+
+static void drawSafeThickStroke(M5Canvas& c, int x0, int y0, int x1, int y1, int rad, uint16_t col) {
+  int maxX = c.width()  - 1;
+  int maxY = c.height() - 1;
+  if (maxX <= 0 || maxY <= 0) return;
+
+  x0 = clampi(x0, 0, maxX); y0 = clampi(y0, 0, maxY);
+  x1 = clampi(x1, 0, maxX); y1 = clampi(y1, 0, maxY);
+  rad = clampi(rad, 1, 40);
+
+  c.fillCircle(x0, y0, rad, col);
+  c.fillCircle(x1, y1, rad, col);
+  float dx = (float)(x1 - x0);
+  float dy = (float)(y1 - y0);
+  float len = sqrtf(dx * dx + dy * dy);
+  if (len < 1.0f) return;
+  float nx = -dy / len * (float)rad;
+  float ny =  dx / len * (float)rad;
+  int ax = clampi((int)roundf(x0 + nx), 0, maxX), ay = clampi((int)roundf(y0 + ny), 0, maxY);
+  int bx = clampi((int)roundf(x0 - nx), 0, maxX), by = clampi((int)roundf(y0 - ny), 0, maxY);
+  int cx = clampi((int)roundf(x1 - nx), 0, maxX), cy = clampi((int)roundf(y1 - ny), 0, maxY);
+  int ex = clampi((int)roundf(x1 + nx), 0, maxX), ey = clampi((int)roundf(y1 + ny), 0, maxY);
+  c.fillTriangle(ax, ay, bx, by, cx, cy, col);
+  c.fillTriangle(ax, ay, cx, cy, ex, ey, col);
+}
+
+static void drawTaperedBand(M5Canvas& c, int cx, int cy, float angRad,
+                            float rInner, float rOuter, float halfWInner, float halfWOuter,
+                            uint16_t col) {
+  float ca = cosf(angRad), sa = sinf(angRad);
+  float nx = -sa, ny = ca;
+  int x0 = cx + (int)roundf(ca * rInner + nx * halfWInner);
+  int y0 = cy + (int)roundf(sa * rInner + ny * halfWInner);
+  int x1 = cx + (int)roundf(ca * rInner - nx * halfWInner);
+  int y1 = cy + (int)roundf(sa * rInner - ny * halfWInner);
+  int x2 = cx + (int)roundf(ca * rOuter - nx * halfWOuter);
+  int y2 = cy + (int)roundf(sa * rOuter - ny * halfWOuter);
+  int x3 = cx + (int)roundf(ca * rOuter + nx * halfWOuter);
+  int y3 = cy + (int)roundf(sa * rOuter + ny * halfWOuter);
+  c.fillTriangle(x0, y0, x1, y1, x2, y2, col);
+  c.fillTriangle(x0, y0, x2, y2, x3, y3, col);
+}
+
+// =========================================================================
+// 共通トップバー・シフトLED・4段階安心ランプ
+// =========================================================================
+static int calcLedLitCount(int rpm) {
+  const int startRpm = shiftLimitRpm - 2600;
+  if (rpm < startRpm) return 0;
+  if (rpm >= shiftLimitRpm) return 15;
+  float ratio = (float)(rpm - startRpm) / (float)(shiftLimitRpm - startRpm);
+  return clampi((int)(ratio * 15.0f + 0.5f), 0, 15);
+}
+
+static void drawShiftLedBar(M5Canvas& c, int yOff, int litCount, bool revFlash) {
+  c.fillRect(0, yOff, SCR_W, 40, revFlash ? COL_RED_BRIGHT : COL_BG);
+  const int nLed = 15;
+  const int gap  = 10;
+  const int padX = 16;
+  const int ledW = (SCR_W - padX * 2 - gap * (nLed - 1)) / nLed;
+
+  for (int i = 0; i < nLed; i++) {
+    int lx = padX + i * (ledW + gap);
+    bool isOn = revFlash || (i < litCount);
+    uint16_t col = COL_CARD_DARK;
+    if (isOn) {
+      if (revFlash)   col = COL_WHITE;
+      else if (i < 5) col = COL_GREEN;
+      else if (i < 10) col = COL_YELLOW;
+      else            col = COL_RED_BRIGHT;
+    }
+    c.fillRoundRect(lx, yOff + 7, ledW, 26, 6, col);
+    if (!isOn) {
+      c.drawRoundRect(lx, yOff + 7, ledW, 26, 6, COL_BORDER);
+    }
+  }
+}
+
+static void drawStatusLampPill(M5Canvas& c, int x, int y, int w, int h, int lampState) {
+  uint16_t bgCol  = COL_CARD_DARK;
+  uint16_t bdCol  = COL_SLATE_600;
+  uint16_t dotCol = COL_AMBER;
+  const char* txt = "BLE WAIT";
+
+  switch (lampState) {
+    case 0:
+      bgCol = rgb565(34, 30, 18); bdCol = COL_AMBER; dotCol = COL_AMBER; txt = "BLE WAIT";
+      break;
+    case 1:
+      bgCol = rgb565(16, 36, 72); bdCol = COL_CYAN; dotCol = COL_CYAN; txt = "PC WAIT";
+      break;
+    case 2:
+      bgCol = rgb565(12, 62, 36); bdCol = COL_GREEN; dotCol = COL_GREEN; txt = "ALL OK";
+      break;
+    case 3:
+    default:
+      bgCol = rgb565(88, 16, 26); bdCol = COL_RED_BRIGHT; dotCol = COL_RED_BRIGHT; txt = "REC ON";
+      break;
+  }
+
+  c.fillRoundRect(x, y, w, h, 8, bgCol);
+  c.drawRoundRect(x, y, w, h, 8, bdCol);
+  c.fillCircle(x + 16, y + h / 2, 6, dotCol);
+  drawFittedItalicText(c, txt, x + 28, y + h / 2 + 1, 14.0f, w - 36, COL_WHITE, DATUM_ML);
+}
+
+static void formatModeButtonLabel(char* out, size_t outSz) {
+  if (demoMode) {
+    snprintf(out, outSz, "MODE:DEMO");
+  } else if (telem.canAlive) {
+    uint16_t showHz = (can420Hz > 0) ? can420Hz : canTotalHz;
+    if (showHz > 0) snprintf(out, outSz, "CAN %uHz", (unsigned)showHz);
+    else            snprintf(out, outSz, "MODE:CAN");
+  } else {
+    snprintf(out, outSz, "CAN WAIT");
+  }
+}
+
+// 共通トップバー座標定数
+static constexpr int HDR_Y      = 44;
+static constexpr int HDR_H      = 40;
+static constexpr int HDR_TAB_X0 = 10;
+static constexpr int HDR_TAB_W  = 144;
+static constexpr int HDR_TAB_SP = 6;
+static constexpr int HDR_SHF_X  = 614;
+static constexpr int HDR_SHF_W  = 176;
+static constexpr int HDR_BRT_X  = 798;
+static constexpr int HDR_BRT_W  = 124;
+static constexpr int HDR_LMP_X  = 930;
+static constexpr int HDR_LMP_W  = 158;
+static constexpr int HDR_MOD_X  = 1096;
+static constexpr int HDR_MOD_W  = 174;
+
+static void drawUnifiedTopBar(M5Canvas& c, int activePage, bool revFlash) {
+  drawShiftLedBar(c, 0, calcLedLitCount(telem.rpm), revFlash);
+  c.fillRect(0, 40, SCR_W, 48, COL_BG);
+
+  static const char* TAB_NAMES[4] = { "P1:RACE", "P2:RACE+", "P3:PEDAL", "P4:ROAD" };
+  for (int i = 0; i < 4; i++) {
+    int tx = HDR_TAB_X0 + i * (HDR_TAB_W + HDR_TAB_SP);
+    bool act = (i == activePage);
+    uint16_t bg = act ? COL_PINK_CARD : COL_CARD_TOP;
+    uint16_t bd = act ? COL_WHITE     : COL_BORDER;
+    c.fillRoundRect(tx, HDR_Y, HDR_TAB_W, HDR_H, 8, bg);
+    c.drawRoundRect(tx, HDR_Y, HDR_TAB_W, HDR_H, 8, bd);
+    drawFittedItalicText(c, TAB_NAMES[i], tx + HDR_TAB_W / 2, HDR_Y + HDR_H / 2 + 1,
+                         14.0f, HDR_TAB_W - 14, act ? COL_WHITE : COL_SLATE_200, DATUM_MC);
+  }
+
+  char buf[32];
+  c.fillRoundRect(HDR_SHF_X, HDR_Y, HDR_SHF_W, HDR_H, 8, COL_CARD_TOP);
+  c.drawRoundRect(HDR_SHF_X, HDR_Y, HDR_SHF_W, HDR_H, 8, COL_BORDER);
+  snprintf(buf, sizeof(buf), "SHIFT:%d", shiftLimitRpm);
+  drawFittedItalicText(c, buf, HDR_SHF_X + HDR_SHF_W / 2, HDR_Y + HDR_H / 2 + 1,
+                       14.0f, HDR_SHF_W - 16, COL_CYAN, DATUM_MC);
+
+  c.fillRoundRect(HDR_BRT_X, HDR_Y, HDR_BRT_W, HDR_H, 8, COL_CARD_TOP);
+  c.drawRoundRect(HDR_BRT_X, HDR_Y, HDR_BRT_W, HDR_H, 8, COL_BORDER);
+  snprintf(buf, sizeof(buf), "BRT %s", BRT_LABEL[brtIdx]);
+  drawFittedItalicText(c, buf, HDR_BRT_X + HDR_BRT_W / 2, HDR_Y + HDR_H / 2 + 1,
+                       14.0f, HDR_BRT_W - 14, COL_YELLOW, DATUM_MC);
+
+  drawStatusLampPill(c, HDR_LMP_X, HDR_Y, HDR_LMP_W, HDR_H, getEffectiveLampState());
+
+  uint16_t mBg = demoMode ? rgb565(18, 42, 78) : (telem.canAlive ? rgb565(12, 64, 34) : rgb565(64, 18, 22));
+  uint16_t mBd = demoMode ? COL_BLUE : (telem.canAlive ? COL_GREEN : COL_RED);
+  c.fillRoundRect(HDR_MOD_X, HDR_Y, HDR_MOD_W, HDR_H, 8, mBg);
+  c.drawRoundRect(HDR_MOD_X, HDR_Y, HDR_MOD_W, HDR_H, 8, mBd);
+  formatModeButtonLabel(buf, sizeof(buf));
+  drawFittedItalicText(c, buf,
+                       HDR_MOD_X + HDR_MOD_W / 2, HDR_Y + HDR_H / 2 + 1,
+                       14.0f, HDR_MOD_W - 16, COL_WHITE, DATUM_MC);
+}
+
+// =========================================================================
+// 灯火アイコン（左右ウィンカー・スモール/ロー・ハイビーム・サイドブレーキ）
+// =========================================================================
+static void drawTurnArrowIcon(M5Canvas& c, int cx, int cy, bool rightDir, bool on) {
+  uint16_t col = on ? COL_GREEN : COL_ICON_OFF;
+  if (!rightDir) {
+    c.fillTriangle(cx - 26, cy, cx - 2, cy - 20, cx - 2, cy + 20, col);
+    c.fillRect(cx - 4, cy - 9, 26, 18, col);
+  } else {
+    c.fillTriangle(cx + 26, cy, cx + 2, cy - 20, cx + 2, cy + 20, col);
+    c.fillRect(cx - 22, cy - 9, 26, 18, col);
+  }
+}
+
+static void drawLowBeamIcon(M5Canvas& c, int cx, int cy, bool on, uint16_t bgCol) {
+  uint16_t col = on ? COL_GREEN : COL_ICON_OFF;
+  c.fillCircle(cx + 8, cy, 16, col);
+  c.fillRect(cx - 12, cy - 17, 20, 34, bgCol);
+  c.fillRect(cx + 5, cy - 15, 4, 30, col);
+  c.fillCircle(cx + 9, cy, 11, bgCol);
+  c.fillRect(cx + 5, cy - 14, 4, 28, col);
+  for (int i = -1; i <= 1; i++) {
+    int y0 = cy + i * 10;
+    drawSafeThickStroke(c, cx - 4, y0, cx - 23, y0 + 7, 2, col);
+  }
+}
+
+static void drawHighBeamIcon(M5Canvas& c, int cx, int cy, bool on, uint16_t bgCol) {
+  uint16_t col = on ? COL_CYAN : COL_ICON_OFF;
+  c.fillCircle(cx + 8, cy, 16, col);
+  c.fillRect(cx - 12, cy - 17, 20, 34, bgCol);
+  c.fillRect(cx + 5, cy - 15, 4, 30, col);
+  c.fillCircle(cx + 9, cy, 11, bgCol);
+  c.fillRect(cx + 5, cy - 14, 4, 28, col);
+  for (int i = -1; i <= 1; i++) {
+    int y0 = cy + i * 10;
+    drawSafeThickStroke(c, cx - 4, y0, cx - 24, y0, 2, col);
+  }
+}
+
+static void drawParkBrakeIcon(M5Canvas& c, int cx, int cy, bool on) {
+  uint16_t col = on ? COL_RED_BRIGHT : COL_ICON_OFF;
+  c.drawCircle(cx, cy, 17, col);
+  c.drawCircle(cx, cy, 16, col);
+  c.drawCircle(cx, cy, 15, col);
+  c.drawArc(cx, cy, 23, 20, 140, 220, col);
+  c.drawArc(cx, cy, 23, 20, 320, 40, col);
+  drawFittedItalicText(c, "P", cx, cy + 1, 18.0f, 22, col, DATUM_MC);
+}
+
+// =========================================================================
+// P2: RACE+ 専用 70px インジケーターバー＆共有警告スロット
+// =========================================================================
+static void drawP2IndicatorBar(M5Canvas& c, int yOff, uint16_t lightBits, uint16_t warnBits) {
+  c.fillRect(0, yOff, SCR_W, P2_IND_H, COL_BG);
+  c.fillRoundRect(10, yOff + 3, SCR_W - 20, P2_IND_H - 6, 10, COL_IND_BG);
+  c.drawRoundRect(10, yOff + 3, SCR_W - 20, P2_IND_H - 6, 10, COL_BORDER);
+
+  int cy = yOff + P2_IND_H / 2;
+  drawTurnArrowIcon(c, 58,  cy, false, (lightBits & LBIT_TURN_L)  != 0);
+  drawLowBeamIcon(c,   138, cy, (lightBits & LBIT_LOW_SML) != 0, COL_IND_BG);
+  drawHighBeamIcon(c,  218, cy, (lightBits & LBIT_HIGH)    != 0, COL_IND_BG);
+  drawParkBrakeIcon(c, 298, cy, (lightBits & LBIT_PARKBK)  != 0);
+
+  c.drawFastVLine(344,  yOff + 10, P2_IND_H - 20, COL_BORDER);
+  c.drawFastVLine(1176, yOff + 10, P2_IND_H - 20, COL_BORDER);
+
+  drawTurnArrowIcon(c, 1222, cy, true, (lightBits & LBIT_TURN_R) != 0);
+
+  struct WarnSpec { uint16_t mask; const char* label; uint16_t bg; uint16_t bd; };
+  static const WarnSpec SPECS[7] = {
+    { WBIT_OIL,     "OIL P",   rgb565(135, 16, 24), COL_RED_BRIGHT },
+    { WBIT_DSC_OFF, "DSC OFF", rgb565(120, 68, 8),  COL_AMBER      },
+    { WBIT_DSC_ACT, "DSC ACT", rgb565(120, 68, 8),  COL_YELLOW     },
+    { WBIT_MIL,     "CHECK",   rgb565(120, 68, 8),  COL_AMBER      },
+    { WBIT_ABS,     "ABS",     rgb565(120, 68, 8),  COL_AMBER      },
+    { WBIT_BATT,    "BATT",    rgb565(135, 16, 24), COL_RED_BRIGHT },
+    { WBIT_EPS,     "EPS",     rgb565(135, 16, 24), COL_RED_BRIGHT }
+  };
+
+  int activeIdx[7];
+  int activeCnt = 0;
+  for (int i = 0; i < 7; i++) {
+    if (warnBits & SPECS[i].mask) activeIdx[activeCnt++] = i;
+  }
+
+  if (activeCnt > 0) {
+    int slotW = (activeCnt <= 5) ? 148 : 112;
+    int gap   = 10;
+    int totalW = activeCnt * slotW + (activeCnt - 1) * gap;
+    int sx = 354 + ((1166 - 354) - totalW) / 2;
+    for (int i = 0; i < activeCnt; i++) {
+      const auto& sp = SPECS[activeIdx[i]];
+      int tx = sx + i * (slotW + gap);
+      c.fillRoundRect(tx, yOff + 11, slotW, P2_IND_H - 22, 8, sp.bg);
+      c.drawRoundRect(tx, yOff + 11, slotW, P2_IND_H - 22, 8, sp.bd);
+      drawFittedItalicText(c, sp.label, tx + slotW / 2, cy + 1, 18.0f, slotW - 14, COL_WHITE, DATUM_MC);
+    }
+  }
+}
+
+// =========================================================================
+// P1 / P2 セクタボード（68px大型セクタタイム＋クリップ保護）
+// =========================================================================
+static void drawSectorRow(M5Canvas& c, int x, int y, int w, int h,
+                          const char* title, const char* timeStr,
+                          float deltaVal, bool isBadgeMode, const char* badgeText,
+                          uint16_t rowBg, uint16_t rowBd, uint16_t timeCol) {
+  c.fillRoundRect(x, y, w, h, 10, rowBg);
+  c.drawRoundRect(x, y, w, h, 10, rowBd);
+
+  int cy    = y + h / 2;
+  int pillW = 178;
+  int pillH = h - 12;
+  int pillX = x + w - pillW - 8;
+  int pillY = y + 6;
+
+  uint16_t titleCol = (rowBg == COL_CARD_TOP) ? COL_SLATE_200 : COL_WHITE;
+  drawFittedItalicText(c, title, x + 14, cy, 28.0f, 92, titleCol, DATUM_ML);
+
+  int timeAreaX = x + 108;
+  int timeAreaW = pillX - timeAreaX - 10;
+  c.setClipRect(timeAreaX, y + 3, timeAreaW, h - 6);
+  drawFittedItalicText(c, timeStr, timeAreaX + timeAreaW / 2, cy + 2, 68.0f, timeAreaW - 4,
+                       timeCol, DATUM_MC, 0, "1'88.88");
+  c.clearClipRect();
+
+  if (isBadgeMode) {
+    uint16_t bBg = (rowBg == COL_OPT_BG) ? rgb565(8, 78, 122) : rgb565(12, 92, 54);
+    uint16_t bBd = (rowBg == COL_OPT_BG) ? COL_CYAN : COL_GREEN;
+    c.fillRoundRect(pillX, pillY, pillW, pillH, 8, bBg);
+    c.drawRoundRect(pillX, pillY, pillW, pillH, 8, bBd);
+    drawFittedItalicText(c, badgeText, pillX + pillW / 2, cy, 14.0f, pillW - 14, COL_WHITE, DATUM_MC);
+  } else {
+    bool faster = (deltaVal <= 0.0f);
+    uint16_t pBg = faster ? COL_OPT_BG : COL_PINK_CARD;
+    uint16_t pBd = faster ? COL_CYAN   : COL_RED_BRIGHT;
+    c.fillRoundRect(pillX, pillY, pillW, pillH, 8, pBg);
+    c.drawRoundRect(pillX, pillY, pillW, pillH, 8, pBd);
+    char dBuf[16];
+    snprintf(dBuf, sizeof(dBuf), "%+.2f", deltaVal);
+    drawFittedItalicText(c, dBuf, pillX + pillW / 2, cy, 28.0f, pillW - 16, COL_WHITE, DATUM_MC);
+  }
+}
+
+static void drawSectorBoard(M5Canvas& c, int x, int y, int w, int h, bool revFlash) {
+  drawCardSolid(c, x, y, w, h, COL_CARD_DARK, COL_BORDER, 12, revFlash);
+
+  c.fillRect(x + 14, y + 12, 6, 26, COL_CYAN);
+  drawFittedItalicText(c, "SECTOR BOARD", x + 28, y + 25, 18.0f, 320, COL_WHITE, DATUM_ML);
+
+  char trkBuf[36];
+  snprintf(trkBuf, sizeof(trkBuf), "CIRCUIT: %s", CIRCUIT_NAMES[circuitIdx]);
+  c.fillRoundRect(x + w - 274, y + 8, 262, 34, 6, COL_BLUE_DARK);
+  c.drawRoundRect(x + w - 274, y + 8, 262, 34, 6, COL_CYAN);
+  drawFittedItalicText(c, trkBuf, x + w - 143, y + 25, 14.0f, 246, COL_CYAN, DATUM_MC);
+
+  int innerTop = y + 48;
+  int innerH   = h - 56;
+  int gap      = 6;
+  int rowH     = (innerH - gap * 5) / 6;
+  int rx       = x + 12;
+  int rw       = w - 24;
+
+  char tBuf[24];
+  formatLapTimePrime(telem.s3Sec, tBuf, sizeof(tBuf));
+  drawSectorRow(c, rx, innerTop + 0 * (rowH + gap), rw, rowH,
+                "S3", tBuf, telem.s3Delta, false, nullptr, COL_CARD_TOP, COL_BORDER, COL_WHITE);
+
+  formatLapTimePrime(telem.s2Sec, tBuf, sizeof(tBuf));
+  drawSectorRow(c, rx, innerTop + 1 * (rowH + gap), rw, rowH,
+                "S2", tBuf, telem.s2Delta, false, nullptr, COL_CARD_TOP, COL_BORDER, COL_WHITE);
+
+  formatLapTimePrime(telem.s1Sec, tBuf, sizeof(tBuf));
+  drawSectorRow(c, rx, innerTop + 2 * (rowH + gap), rw, rowH,
+                "S1", tBuf, telem.s1Delta, false, nullptr, COL_CARD_TOP, COL_BORDER, COL_WHITE);
+
+  formatLapTimePrime(telem.lastLapSec, tBuf, sizeof(tBuf));
+  drawSectorRow(c, rx, innerTop + 3 * (rowH + gap), rw, rowH,
+                "LAST", tBuf, telem.lastDelta, false, nullptr, COL_CARD_TOP, COL_BORDER, COL_YELLOW);
+
+  formatLapTimePrime(telem.bestLapSec, tBuf, sizeof(tBuf));
+  drawSectorRow(c, rx, innerTop + 4 * (rowH + gap), rw, rowH,
+                "BEST", tBuf, 0.0f, true, "SESSION BEST", COL_GREEN_CARD, COL_GREEN, COL_WHITE);
+
+  formatLapTimePrime(telem.optLapSec, tBuf, sizeof(tBuf));
+  drawSectorRow(c, rx, innerTop + 5 * (rowH + gap), rw, rowH,
+                "OPT.", tBuf, 0.0f, true, "IDEAL LAP", COL_OPT_BG, COL_CYAN, COL_WHITE);
+}
+
+static void getP12RowMetrics(bool isPlus, int& topY,
+                             int& r1Y, int& r1H,
+                             int& r2Y, int& r2H,
+                             int& r3Y, int& r3H) {
+  const int gap = 8;
+  if (!isPlus) {
+    topY = 94;
+    r1Y  = topY;
+    r1H  = 200;
+    r2Y  = r1Y + r1H + gap;
+    r2H  = 200;
+    r3Y  = r2Y + r2H + gap;
+    r3H  = SCR_H - 10 - r3Y;
+  } else {
+    topY = P2_IND_Y + P2_IND_H + 6;
+    r1Y  = topY;
+    r1H  = 176;
+    r2Y  = r1Y + r1H + gap;
+    r2H  = 178;
+    r3Y  = r2Y + r2H + gap;
+    r3H  = SCR_H - 10 - r3Y;
+  }
+}
+
+static inline int getSessionDisplaySec() {
+  if (telem.sessionSec <= 0.0f) return 0;
+  return (int)ceilf(telem.sessionSec - 0.001f);
+}
+
+static inline int getSessionTimerStateCode() {
+  int dispSec   = getSessionDisplaySec();
+  int presetSec = SESSION_PRESET_MIN[sessionPresetIdx] * 60;
+  if (dispSec <= 0) return 4;                        // TIME UP
+  if (sessionTimerRunning) {
+    return (dispSec <= 60) ? 3 : 2;                  // 3:残り1分警告 / 2:カウントダウン中
+  }
+  return (dispSec < presetSec) ? 1 : 0;              // 1:一時停止 / 0:待機
+}
+
+static void drawSessionTimerCardContent(M5Canvas& c, int x, int y, int w, int h, bool revFlash) {
+  int st = getSessionTimerStateCode();
+  uint16_t bdCol  = COL_BORDER;
+  uint16_t numCol = COL_SLATE_200;
+  uint16_t subCol = COL_CYAN;
+  const char* subTxt = "TAP TO START";
+
+  switch (st) {
+    case 4: // TIME UP
+      bdCol = COL_RED_BRIGHT; numCol = COL_RED_BRIGHT; subCol = COL_RED_BRIGHT; subTxt = "TIME UP!";
+      break;
+    case 3: // 残り1分以内
+      bdCol = COL_AMBER; numCol = COL_YELLOW; subCol = COL_AMBER; subTxt = "LAST 1 MIN!";
+      break;
+    case 2: // カウントダウン中
+      bdCol = COL_CYAN; numCol = COL_WHITE; subCol = COL_GREEN; subTxt = "COUNTDOWN";
+      break;
+    case 1: // 一時停止中
+      bdCol = COL_AMBER; numCol = COL_YELLOW; subCol = COL_AMBER; subTxt = "PAUSED (HOLD RST)";
+      break;
+    case 0: // 待機
+    default:
+      bdCol = COL_BORDER; numCol = COL_SLATE_200; subCol = COL_CYAN; subTxt = "TAP TO START";
+      break;
+  }
+
+  drawCardSolid(c, x, y, w, h, COL_CARD_TOP, bdCol, 12, revFlash);
+  drawFittedItalicText(c, "SESSION", x + 12, y + 19, 12.0f, w - 92, COL_SLATE_400, DATUM_ML);
+
+  // 右上プリセット切替バッジ（10m / 15m / 20m / 30m）
+  char pBuf[12];
+  snprintf(pBuf, sizeof(pBuf), "%dm", SESSION_PRESET_MIN[sessionPresetIdx]);
+  int pillW = 64, pillH = 26;
+  int pillX = x + w - pillW - 8;
+  int pillY = y + 6;
+  c.fillRoundRect(pillX, pillY, pillW, pillH, 6, COL_BLUE_DARK);
+  c.drawRoundRect(pillX, pillY, pillW, pillH, 6, COL_CYAN);
+  drawFittedItalicText(c, pBuf, pillX + pillW / 2, pillY + pillH / 2 + 1, 14.0f, pillW - 10, COL_CYAN, DATUM_MC);
+
+  char buf[16];
+  int sSec = getSessionDisplaySec();
+  snprintf(buf, sizeof(buf), "%02d:%02d", sSec / 60, sSec % 60);
+  drawFittedItalicText(c, buf, x + w / 2, y + h / 2 + 6, 44.0f, w - 24, numCol, DATUM_MC);
+  drawFittedItalicText(c, subTxt, x + w / 2, y + h - 18, 12.0f, w - 20, subCol, DATUM_MC);
+}
+
+static void drawPage1Or2(M5Canvas& c, bool isPlus, bool revFlash) {
+  c.fillScreen(COL_BG);
+  drawUnifiedTopBar(c, isPlus ? 1 : 0, revFlash);
+
+  if (isPlus) {
+    drawP2IndicatorBar(c, P2_IND_Y, telem.lightBits, telem.warnBits);
+  }
+
+  int topY, r1Y, r1H, r2Y, r2H, r3Y, r3H;
+  getP12RowMetrics(isPlus, topY, r1Y, r1H, r2Y, r2H, r3Y, r3H);
+
+  char buf[32];
+
+  // --- Row 1 Left: LAP ---
+  drawCardSolid(c, 10, r1Y, 168, r1H, COL_CARD_TOP, COL_YELLOW, 12, revFlash);
+  drawFittedItalicText(c, "LAP", 20, r1Y + 18, 14.0f, 80, COL_YELLOW, DATUM_ML);
+  int lapBoxTop = r1Y + 34;
+  int lapBoxH   = r1H - 64;
+  c.setClipRect(16, lapBoxTop, 156, lapBoxH);
+  snprintf(buf, sizeof(buf), "%d", telem.lapCount);
+  drawFittedItalicText(c, buf, 94, lapBoxTop + lapBoxH / 2 + 8, 68.0f, 148, COL_YELLOW, DATUM_MC);
+  c.clearClipRect();
+  snprintf(buf, sizeof(buf), "TRP %.0f", telem.tripKm);
+  drawFittedItalicText(c, buf, 168, r1Y + r1H - 16, 12.0f, 140, COL_SLATE_400, DATUM_MR);
+
+  // --- Row 1 Right: SPEED (VLWディセント分の視覚上ズレを +12px 補正＆上余白拡張) ---
+  drawCardSolid(c, 186, r1Y, 422, r1H, COL_CARD_TOP, COL_BORDER, 12, revFlash);
+  drawFittedItalicText(c, "SPEED km/h", 200, r1Y + 14, 14.0f, 200, COL_CYAN, DATUM_ML);
+  snprintf(buf, sizeof(buf), "%d", telem.rpm);
+  drawFittedItalicText(c, buf, 594, r1Y + 14, 18.0f, 140, COL_GREEN, DATUM_MR);
+  int spdBoxTop = r1Y + 26;
+  int spdBoxH   = r1H - 30;
+  c.setClipRect(194, spdBoxTop, 406, spdBoxH);
+  snprintf(buf, sizeof(buf), "%d", (int)(telem.speedKmh + 0.5f));
+  drawFittedItalicText(c, buf, 397, spdBoxTop + spdBoxH / 2 + 12, 80.0f, 372, COL_WHITE, DATUM_MC, 0, "888");
+  c.clearClipRect();
+
+  // --- Row 2 Left: LAP TIMER ---
+  drawCardSolid(c, 10, r2Y, 378, r2H, COL_CARD_TOP, COL_BORDER, 12, revFlash);
+  drawFittedItalicText(c, "LAP TIMER", 22, r2Y + 20, 14.0f, 220, COL_CYAN, DATUM_ML);
+  snprintf(buf, sizeof(buf), "%dm", (int)telem.lapDistM);
+  c.fillRoundRect(284, r2Y + 8, 92, 26, 6, COL_CARD_DARK);
+  drawFittedItalicText(c, buf, 330, r2Y + 21, 12.0f, 84, COL_SLATE_200, DATUM_MC);
+  c.setClipRect(18, r2Y + 40, 362, r2H - 76);
+  formatLapTimePrime(telem.lapTimeSec, buf, sizeof(buf));
+  drawFittedItalicText(c, buf, 199, r2Y + r2H / 2 + 2, 68.0f, 354, COL_WHITE, DATUM_MC);
+  c.clearClipRect();
+  drawFittedItalicText(c, "TARGET: 1'13.50", 22, r2Y + r2H - 18, 12.0f, 210, COL_CYAN, DATUM_ML);
+  drawFittedItalicText(c, "SECTOR 3", 376, r2Y + r2H - 18, 12.0f, 130, COL_SLATE_400, DATUM_MR);
+
+  // --- Row 2 Right: BEST D ---
+  bool isFaster  = (telem.deltaSec <= 0.0f);
+  uint16_t bdBg  = isFaster ? COL_OPT_BG : COL_PINK_CARD;
+  uint16_t bdFrm = isFaster ? COL_CYAN   : COL_RED_BRIGHT;
+  c.fillRoundRect(396, r2Y, 212, r2H, 10, bdBg);
+  c.drawRoundRect(396, r2Y, 212, r2H, 10, bdFrm);
+  drawFittedItalicText(c, "BEST D", 408, r2Y + 20, 14.0f, 86, COL_WHITE, DATUM_ML);
+  drawFittedItalicText(c, "REF:BEST", 598, r2Y + 20, 12.0f, 88, COL_SLATE_200, DATUM_MR);
+  snprintf(buf, sizeof(buf), "%+.2f", telem.deltaSec);
+  drawFittedItalicText(c, buf, 502, r2Y + r2H / 2 + 2, 44.0f, 188, COL_WHITE, DATUM_MC);
+  drawFittedItalicText(c, isFaster ? "FASTER TIME" : "SLOWER TIME", 502, r2Y + r2H - 20,
+                       12.0f, 188, COL_WHITE, DATUM_MC);
+
+  // --- Row 3 Left: WATER TEMP ---
+  drawCardSolid(c, 10, r3Y, 194, r3H, COL_CARD_TOP, COL_BORDER, 12, revFlash);
+  drawFittedItalicText(c, "WATER TEMP", 22, r3Y + 18, 12.0f, 172, COL_SLATE_400, DATUM_ML);
+  snprintf(buf, sizeof(buf), "%d C", (int)(telem.waterTempC + 0.5f));
+  drawFittedItalicText(c, buf, 107, r3Y + r3H / 2 + 8, 44.0f, 168,
+                       getWaterColor(telem.waterTempC, isPlus), DATUM_MC);
+
+  // --- Row 3 Mid: SESSION TIMER ---
+  drawSessionTimerCardContent(c, 212, r3Y, 194, r3H, revFlash);
+
+  // --- Row 3 Right: CLOCK / FUEL ---
+  drawCardSolid(c, 414, r3Y, 194, r3H, COL_CARD_TOP, COL_BORDER, 12, revFlash);
+  drawFittedItalicText(c, "CLOCK", 424, r3Y + 18, 12.0f, 76, COL_SLATE_400, DATUM_ML);
+  drawFittedItalicText(c, "14:25", 598, r3Y + 18, 14.0f, 88, COL_SLATE_200, DATUM_MR);
+  drawFittedItalicText(c, "FUEL", 424, r3Y + r3H - 68, 14.0f, 60, COL_SLATE_400, DATUM_ML);
+  uint16_t fCol = getFuelColor(telem.fuelPct, isPlus);
+  snprintf(buf, sizeof(buf), "%d%%", (int)(telem.fuelPct + 0.5f));
+  drawFittedItalicText(c, buf, 598, r3Y + r3H - 68, 44.0f, 108, fCol, DATUM_MR);
+  c.fillRoundRect(424, r3Y + r3H - 24, 172, 12, 4, COL_CARD_DARK);
+  int fFill = (int)(clampf(telem.fuelPct, 0.0f, 100.0f) * 0.01f * 172);
+  if (fFill > 0) c.fillRoundRect(424, r3Y + r3H - 24, fFill, 12, 4, fCol);
+
+  // --- Right Column: SECTOR BOARD ---
+  drawSectorBoard(c, 618, topY, 652, SCR_H - topY - 10, revFlash);
+}
+
+// =========================================================================
+// P3: PEDAL ウィジェット（リアルスポーツステアリング内蔵G-BALL＋80px固定速度）
+// =========================================================================
+static constexpr int P3_SG_CX       = 597;
+static constexpr int P3_SG_CY       = 404;
+static constexpr int P3_SG_STEER_R  = 244;
+static constexpr int P3_SG_GBALL_R  = 152;
+static constexpr int P3_SG_BOX_X    = 343;
+static constexpr int P3_SG_BOX_Y    = 150;
+static constexpr int P3_SG_BOX_W    = 508;
+static constexpr int P3_SG_BOX_H    = 508;
+
+static void drawGBallWidget(M5Canvas& c, int cx, int cy, int rad) {
+  c.fillCircle(cx, cy, rad, COL_CARD_DARK);
+  c.drawCircle(cx, cy, rad, COL_BORDER);
+  c.drawCircle(cx, cy, (int)(rad * 0.667f), COL_SLATE_600);
+  c.drawCircle(cx, cy, (int)(rad * 0.333f), COL_SLATE_600);
+  c.drawFastHLine(cx - rad, cy, rad * 2, COL_SLATE_600);
+  c.drawFastVLine(cx, cy - rad, rad * 2, COL_SLATE_600);
+
+  drawFittedItalicText(c, "0.5G", cx + (int)(rad * 0.333f) - 2, cy - 11, 12.0f, 44, COL_SLATE_400, DATUM_MR);
+  drawFittedItalicText(c, "1.0G", cx + (int)(rad * 0.667f) - 2, cy - 11, 12.0f, 44, COL_SLATE_400, DATUM_MR);
+  drawFittedItalicText(c, "1.5G", cx + rad - 4, cy - 11, 12.0f, 44, COL_SLATE_400, DATUM_MR);
+
+  const float maxG = 1.5f;
+  for (int i = 0; i < G_TRAIL_LEN; i++) {
+    int idx = (gTrailHead + i) % G_TRAIL_LEN;
+    float px = clampf(gTrail[idx].gx / maxG, -1.0f, 1.0f);
+    float py = clampf(-gTrail[idx].gy / maxG, -1.0f, 1.0f);
+    int gx = cx + (int)(px * (rad - 12));
+    int gy = cy + (int)(py * (rad - 12));
+    uint8_t k = (uint8_t)(40 + i * 9);
+    c.fillCircle(gx, gy, 4, rgb565(0, k, 220));
+  }
+
+  float lx = clampf(telem.latG / maxG, -1.0f, 1.0f);
+  float ly = clampf(-telem.lonG / maxG, -1.0f, 1.0f);
+  int dx = cx + (int)(lx * (rad - 12));
+  int dy = cy + (int)(ly * (rad - 12));
+  c.fillCircle(dx, dy, 14, COL_CYAN);
+  c.fillCircle(dx, dy, 7, COL_WHITE);
+}
+
+static void drawSteerWithGBallWidget(M5Canvas& c, int cx, int cy,
+                                     int steerRad, int gBallRad, float deg) {
+  static constexpr float PI_F = 3.14159265f;
+  float rotRad = deg * PI_F / 180.0f;
+
+  const int rimThick = 28;
+  const int rimIn    = steerRad - rimThick;
+  const int hubR     = gBallRad + 16;
+
+  c.fillCircle(cx, cy, steerRad,      COL_LEATHER_DK);
+  c.fillCircle(cx, cy, steerRad - 5,  COL_LEATHER_MD);
+  c.fillCircle(cx, cy, steerRad - 11, COL_LEATHER_GR);
+  c.fillCircle(cx, cy, steerRad - 19, COL_LEATHER_DK);
+  c.fillCircle(cx, cy, rimIn,         COL_CARD_TOP);
+  c.drawCircle(cx, cy, steerRad - 1,  COL_SLATE_600);
+  c.drawCircle(cx, cy, rimIn,         COL_SLATE_700);
+
+  const float gripAngles[2] = { rotRad - 2.68f, rotRad - 0.46f };
+  for (int g = 0; g < 2; g++) {
+    int tx = cx + (int)roundf(cosf(gripAngles[g]) * (rimIn - 2));
+    int ty = cy + (int)roundf(sinf(gripAngles[g]) * (rimIn - 2));
+    c.fillCircle(tx, ty, 15, COL_LEATHER_DK);
+    c.fillCircle(tx, ty, 10, COL_LEATHER_MD);
+    c.drawCircle(tx, ty, 15, COL_SLATE_600);
+    for (int k = -2; k <= 2; k++) {
+      float da = gripAngles[g] + k * 0.09f;
+      int px = cx + (int)roundf(cosf(da) * (steerRad - 14));
+      int py = cy + (int)roundf(sinf(da) * (steerRad - 14));
+      c.fillCircle(px, py, 2, COL_BLACK);
+    }
+  }
+
+  const float spokeAngs[3] = {
+    rotRad + PI_F - 0.08f,
+    rotRad + 0.08f,
+    rotRad + PI_F * 0.5f
+  };
+  for (int i = 0; i < 3; i++) {
+    float sa = spokeAngs[i];
+    bool isBottom = (i == 2);
+    float wIn  = isBottom ? 34.0f : 30.0f;
+    float wOut = isBottom ? 24.0f : 22.0f;
+    drawTaperedBand(c, cx, cy, sa, (float)(hubR - 8), (float)(rimIn + 10), wIn + 3.0f, wOut + 2.0f, COL_LEATHER_DK);
+    drawTaperedBand(c, cx, cy, sa, (float)(hubR - 1), (float)(rimIn + 1),  wIn - 5.0f, wOut - 7.0f, COL_ALUM_LITE);
+    drawTaperedBand(c, cx, cy, sa, (float)(hubR + 10), (float)(rimIn - 10), isBottom ? 9.0f : 7.0f, isBottom ? 6.0f : 5.0f, COL_CARD_TOP);
+    drawTaperedBand(c, cx, cy, sa, (float)(rimIn - 4), (float)(rimIn + 14), wOut + 4.0f, wOut + 6.0f, COL_LEATHER_MD);
+  }
+
+  float topA = rotRad - PI_F * 0.5f;
+  drawTaperedBand(c, cx, cy, topA, (float)(rimIn + 1), (float)(steerRad - 1), 11.5f, 13.0f, COL_WHITE);
+  drawTaperedBand(c, cx, cy, topA, (float)(rimIn + 1), (float)(steerRad - 1),  8.5f, 10.0f, COL_RED_BRIGHT);
+
+  c.fillCircle(cx, cy, hubR,     COL_LEATHER_DK);
+  c.drawCircle(cx, cy, hubR,     COL_ALUM_LITE);
+  c.fillCircle(cx, cy, gBallRad + 6, COL_SLATE_700);
+  c.drawCircle(cx, cy, gBallRad + 6, COL_CYAN);
+
+  const float boltR = (float)(gBallRad + 11);
+  for (int b = 0; b < 6; b++) {
+    float ba = rotRad + b * (PI_F / 3.0f) + (PI_F / 6.0f);
+    int bx = cx + (int)roundf(cosf(ba) * boltR);
+    int by = cy + (int)roundf(sinf(ba) * boltR);
+    c.fillCircle(bx, by, 4, COL_ALUM_LITE);
+    c.fillCircle(bx, by, 2, COL_BLACK);
+  }
+
+  drawGBallWidget(c, cx, cy, gBallRad);
+}
+
+static void drawVerticalBar(M5Canvas& c, int x, int y, int w, int h,
+                            float pct, float peakPct, uint16_t fillCol, const char* label) {
+  c.fillRoundRect(x, y, w, h, 10, COL_CARD_DARK);
+  c.drawRoundRect(x, y, w, h, 10, COL_BORDER);
+
+  int fillH = (int)(clampf(pct, 0.0f, 100.0f) * 0.01f * (h - 8));
+  if (fillH > 0) {
+    c.fillRoundRect(x + 4, y + h - 4 - fillH, w - 8, fillH, 6, fillCol);
+  }
+  if (peakPct > 2.0f) {
+    int peakY = y + h - 4 - (int)(clampf(peakPct, 0.0f, 100.0f) * 0.01f * (h - 8));
+    c.fillRect(x + 4, peakY - 3, w - 8, 6, COL_YELLOW);
+  }
+
+  char pBuf[16];
+  snprintf(pBuf, sizeof(pBuf), "%d%%", (int)(pct + 0.5f));
+  drawFittedItalicText(c, pBuf, x + w / 2, y - 16, 18.0f, w + 16, COL_WHITE, DATUM_MC);
+  drawFittedItalicText(c, label, x + w / 2, y + h + 24, 18.0f, w + 24, fillCol, DATUM_MC);
+}
+
+static void drawPage3Pedal(M5Canvas& c, bool revFlash) {
+  c.fillScreen(COL_BG);
+  drawUnifiedTopBar(c, 2, revFlash);
+  char buf[40];
+
+  drawCardSolid(c, 10, 94, 286, 616, COL_CARD_TOP, COL_BORDER, 12, revFlash);
+  drawFittedItalicText(c, "GEAR", 24, 112, 14.0f, 160, COL_SLATE_400, DATUM_ML);
+  c.setClipRect(20, 124, 266, 104);
+  drawFittedItalicText(c, gearToStr(telem.gear), 153, 182, 68.0f, 240,
+                       (telem.gear == 7) ? COL_RED_BRIGHT : ((telem.gear == 0) ? COL_GREEN : COL_WHITE),
+                       DATUM_MC);
+  c.clearClipRect();
+
+  c.drawFastHLine(24, 232, 258, COL_BORDER);
+  drawFittedItalicText(c, "SPEED km/h", 24, 244, 14.0f, 200, COL_CYAN, DATUM_ML);
+  c.setClipRect(20, 254, 266, 112);
+  snprintf(buf, sizeof(buf), "%d", (int)(telem.speedKmh + 0.5f));
+  drawFittedItalicText(c, buf, 153, 320, 80.0f, 254, COL_WHITE, DATUM_MC, 0, "888");
+  c.clearClipRect();
+
+  c.drawFastHLine(24, 368, 258, COL_BORDER);
+  drawFittedItalicText(c, "STEER ANGLE", 24, 386, 14.0f, 200, COL_CYAN, DATUM_ML);
+  snprintf(buf, sizeof(buf), "%+d deg", (int)roundf(telem.steerDeg));
+  drawFittedItalicText(c, buf, 153, 440, 44.0f, 254, COL_SLATE_200, DATUM_MC);
+
+  c.drawFastHLine(24, 492, 258, COL_BORDER);
+  drawFittedItalicText(c, "LAP / DELTA", 24, 512, 14.0f, 200, COL_SLATE_400, DATUM_ML);
+  formatLapTimePrime(telem.lapTimeSec, buf, sizeof(buf));
+  drawFittedItalicText(c, buf, 153, 562, 28.0f, 254, COL_WHITE, DATUM_MC);
+  snprintf(buf, sizeof(buf), "%+.2f", telem.deltaSec);
+  drawFittedItalicText(c, buf, 153, 634, 44.0f, 254,
+                       (telem.deltaSec <= 0.0f) ? COL_GREEN : COL_RED_BRIGHT, DATUM_MC);
+
+  drawCardSolid(c, 306, 94, 582, 616, COL_CARD_TOP, COL_BORDER, 12, revFlash);
+  drawFittedItalicText(c, "STEER & G-FORCE", 324, 118, 18.0f, 320, COL_CYAN, DATUM_ML);
+  float totalG = sqrtf(telem.latG * telem.latG + telem.lonG * telem.lonG);
+  snprintf(buf, sizeof(buf), "%.2f G", totalG);
+  drawFittedItalicText(c, buf, 870, 118, 28.0f, 160, COL_CYAN, DATUM_MR);
+  drawSteerWithGBallWidget(c, P3_SG_CX, P3_SG_CY, P3_SG_STEER_R, P3_SG_GBALL_R, telem.steerDeg);
+  snprintf(buf, sizeof(buf), "LAT %+.2fG   LON %+.2fG", telem.latG, telem.lonG);
+  drawFittedItalicText(c, buf, P3_SG_CX, 678, 18.0f, 520, COL_SLATE_200, DATUM_MC);
+
+  drawCardSolid(c, 898, 94, 372, 616, COL_CARD_TOP, COL_BORDER, 12, revFlash);
+  drawFittedItalicText(c, "PEDAL TELEMETRY", 916, 118, 18.0f, 330, COL_CYAN, DATUM_ML);
+  drawVerticalBar(c, 944,  178, 120, 448, telem.brakePct, telem.brakePeakPct, COL_RED_BRIGHT, "BRAKE");
+  drawVerticalBar(c, 1104, 178, 120, 448, telem.throttlePct, 0.0f, COL_GREEN, "THROTTLE");
+}
+
+// =========================================================================
+// P4: ROAD ウィジェット（150px適正ギア＋上切れ完全防止＋80px固定幅SPEED）
+// =========================================================================
+static constexpr int ROAD_FTR_Y      = 646;
+static constexpr int ROAD_GEAR_BOX_X = 500;
+static constexpr int ROAD_GEAR_BOX_Y = 236;
+static constexpr int ROAD_GEAR_BOX_W = 280;
+static constexpr int ROAD_GEAR_BOX_H = 380;
+static constexpr int ROAD_GEAR_CX    = 640;
+static constexpr int ROAD_GEAR_CY    = 446;
+
+static void drawRoadWhiteTachoBar(M5Canvas& c, int x, int y, int w, int h, int rpm, bool revFlash) {
+  c.fillRect(x, y, w, h, COL_WHITE);
+
+  const float maxRpm = 9000.0f;
+  float ratio = clampf((float)rpm / maxRpm, 0.0f, 1.0f);
+  int fillW   = (int)(ratio * w);
+
+  uint16_t barCol = (revFlash || rpm >= shiftLimitRpm) ? COL_RED_BRIGHT : COL_AMBER;
+  if (fillW > 0) {
+    c.fillRect(x, y, fillW, h, barCol);
+  }
+
+  int revX = x + (int)(clampf((float)shiftLimitRpm / maxRpm, 0.0f, 1.0f) * w);
+  if (revX < x + w) {
+    c.fillRect(revX, y, (x + w) - revX, 9, COL_RED_BRIGHT);
+  }
+
+  const int padL = 36;
+  const int spanW = w - padL * 2;
+  for (int k = 0; k <= 90; k++) {
+    int tx = x + padL + (int)((float)k / 90.0f * spanW);
+    bool isMajor = (k % 10 == 0);
+    bool isHalf  = (k % 5 == 0);
+    int tickH    = isMajor ? 24 : (isHalf ? 16 : 9);
+    uint16_t tCol = (k * 100 >= shiftLimitRpm) ? COL_RED : COL_ROAD_BG;
+    c.drawFastVLine(tx, y + 4, tickH, tCol);
+    if (isMajor) {
+      c.drawFastVLine(tx + 1, y + 4, tickH, tCol);
+      char nBuf[4];
+      snprintf(nBuf, sizeof(nBuf), "%d", k / 10);
+      drawFittedItalicText(c, nBuf, tx, y + 58, 28.0f, 36, COL_ROAD_BG, DATUM_MC);
+    }
+  }
+}
+
+static void drawRoadGiantGear(M5Canvas& c, int cx, int cy, int gear) {
+  const char* gs = gearToStr(gear);
+  uint16_t txtCol = COL_WHITE;
+  uint16_t outCol = COL_GREEN;
+  if (gear == 0) {
+    txtCol = rgb565(160, 255, 160);
+    outCol = COL_GREEN;
+  } else if (gear == 7 || gear < 0) {
+    txtCol = COL_RED_BRIGHT;
+    outCol = COL_RED_BRIGHT;
+  }
+
+  const int ox[4] = { -3, 3, 0, 0 };
+  const int oy[4] = { 0, 0, -3, 3 };
+  for (int i = 0; i < 4; i++) {
+    drawItalicText(c, gs, cx + ox[i], cy + oy[i], 150.0f, outCol, DATUM_MC);
+  }
+  drawItalicText(c, gs, cx, cy, 150.0f, txtCol, DATUM_MC);
+}
+
+static void drawRoadFooterBar(M5Canvas& c, int y, bool revFlash) {
+  int h = SCR_H - y;
+  c.fillRect(0, y, SCR_W, h, revFlash ? COL_RED_DARK : COL_ROAD_FTR);
+  c.drawFastHLine(0, y, SCR_W, COL_SLATE_400);
+
+  char buf[32];
+  drawFittedItalicText(c, "FUEL", 24, y + 18, 14.0f, 90, COL_WHITE, DATUM_ML);
+  snprintf(buf, sizeof(buf), "%.1f%%", telem.fuelPct);
+  drawFittedItalicText(c, buf, 290, y + 18, 14.0f, 110, COL_SLATE_200, DATUM_MR);
+  c.fillRect(24, y + 36, 266, 24, COL_ROAD_BG);
+  int fW = (int)(clampf(telem.fuelPct, 0.0f, 100.0f) * 0.01f * 262);
+  if (fW > 0) {
+    c.fillRect(26, y + 38, fW, 20, (telem.fuelPct <= FUEL_LOW_PCT) ? COL_AMBER : COL_WHITE);
+  }
+
+  int barX = 360, barW = 460, midX = barX + barW / 2;
+  drawFittedItalicText(c, "BRAKE", midX - 95, y + 18, 14.0f, 120, COL_WHITE, DATUM_MC);
+  drawFittedItalicText(c, "ACCEL", midX + 95, y + 18, 14.0f, 120, COL_WHITE, DATUM_MC);
+  c.fillRect(barX, y + 36, barW, 24, COL_ROAD_BG);
+  int brkW = (int)(clampf(telem.brakePct, 0.0f, 100.0f) * 0.01f * (barW / 2 - 4));
+  int accW = (int)(clampf(telem.throttlePct, 0.0f, 100.0f) * 0.01f * (barW / 2 - 4));
+  if (brkW > 0) c.fillRect(midX - 2 - brkW, y + 38, brkW, 20, COL_RED_BRIGHT);
+  if (accW > 0) c.fillRect(midX + 2, y + 38, accW, 20, COL_GREEN);
+  c.drawFastVLine(midX, y + 34, 28, COL_WHITE);
+
+  drawFittedItalicText(c, "BATT", 884, y + 17, 14.0f, 150, COL_SLATE_200, DATUM_ML);
+  snprintf(buf, sizeof(buf), "%.1f V", telem.battVolt);
+  drawFittedItalicText(c, buf, 884, y + 50, 28.0f, 165, COL_WHITE, DATUM_ML);
+
+  drawFittedItalicText(c, "tAmb", 1094, y + 17, 14.0f, 150, COL_SLATE_200, DATUM_ML);
+  snprintf(buf, sizeof(buf), "%d C", (int)roundf(telem.ambientTempC));
+  drawFittedItalicText(c, buf, 1094, y + 50, 28.0f, 150, COL_WHITE, DATUM_ML);
+}
+
+static void drawRoadLabeledBox(M5Canvas& c, int x, int y, int w, int h, const char* label) {
+  c.drawRect(x, y, w, h, COL_WHITE);
+  c.drawRect(x + 1, y + 1, w - 2, h - 2, COL_WHITE);
+  c.fillRect(x + w / 2 - 58, y - 10, 116, 22, COL_ROAD_BG);
+  drawFittedItalicText(c, label, x + w / 2, y + 1, 18.0f, 108, COL_WHITE, DATUM_MC);
+}
+
+static void drawPage4Road(M5Canvas& c, bool revFlash) {
+  c.fillScreen(COL_ROAD_BG);
+  drawUnifiedTopBar(c, 3, revFlash);
+  char buf[32];
+
+  drawFittedItalicText(c, "ROAD", 28, 104, 18.0f, 160, COL_WHITE, DATUM_ML);
+  drawFittedItalicText(c, "RPM X1000", SCR_W - 28, 104, 14.0f, 200, COL_SLATE_200, DATUM_MR);
+
+  drawRoadWhiteTachoBar(c, 24, 120, SCR_W - 48, 88, telem.rpm, revFlash);
+
+  drawTurnArrowIcon(c, 92,  256, false, (telem.lightBits & LBIT_TURN_L)  != 0);
+  drawLowBeamIcon(c,   92,  334, (telem.lightBits & LBIT_LOW_SML) != 0, COL_ROAD_BG);
+  drawParkBrakeIcon(c, 198, 334, (telem.lightBits & LBIT_PARKBK)  != 0);
+  drawHighBeamIcon(c,  92,  410, (telem.lightBits & LBIT_HIGH)    != 0, COL_ROAD_BG);
+  drawTurnArrowIcon(c, 1188, 256, true, (telem.lightBits & LBIT_TURN_R) != 0);
+
+  drawFittedItalicText(c, "APS", 336, 244, 18.0f, 130, COL_SLATE_200, DATUM_MC);
+  snprintf(buf, sizeof(buf), "%d", (int)(telem.throttlePct + 0.5f));
+  drawFittedItalicText(c, buf, 336, 294, 44.0f, 130, COL_WHITE, DATUM_MC);
+
+  drawFittedItalicText(c, "BRAKE", 336, 360, 18.0f, 130, COL_SLATE_200, DATUM_MC);
+  snprintf(buf, sizeof(buf), "%d", (int)(telem.brakePct + 0.5f));
+  drawFittedItalicText(c, buf, 336, 410, 44.0f, 130, COL_WHITE, DATUM_MC);
+
+  drawRoadGiantGear(c, ROAD_GEAR_CX, ROAD_GEAR_CY, telem.gear);
+
+  drawRoadLabeledBox(c, 840, 234, 270, 108, "SPEED");
+  c.setClipRect(848, 246, 254, 92);
+  snprintf(buf, sizeof(buf), "%d", (int)(telem.speedKmh + 0.5f));
+  drawFittedItalicText(c, buf, 1094, 298, 80.0f, 244, COL_WHITE, DATUM_MR, 0, "888");
+  c.clearClipRect();
+
+  drawRoadLabeledBox(c, 840, 364, 270, 108, "RPM");
+  snprintf(buf, sizeof(buf), "%d", telem.rpm);
+  drawFittedItalicText(c, buf, 1094, 424, 68.0f, 240, COL_WHITE, DATUM_MR);
+
+  drawFittedItalicText(c, "ECT", 220, 514, 18.0f, 160, COL_SLATE_200, DATUM_MC);
+  snprintf(buf, sizeof(buf), "%d", (int)(telem.waterTempC + 0.5f));
+  drawFittedItalicText(c, buf, 220, 582, 68.0f, 180,
+                       getWaterColor(telem.waterTempC, true) == COL_RED_BRIGHT ? COL_RED_BRIGHT : COL_WHITE, DATUM_MC);
+
+  drawFittedItalicText(c, "FUEL %", 975, 514, 18.0f, 160, COL_SLATE_200, DATUM_MC);
+  snprintf(buf, sizeof(buf), "%d", (int)(telem.fuelPct + 0.5f));
+  drawFittedItalicText(c, buf, 975, 582, 68.0f, 180,
+                       getFuelColor(telem.fuelPct, true) == COL_AMBER ? COL_AMBER : COL_WHITE, DATUM_MC);
+
+  drawRoadFooterBar(c, ROAD_FTR_Y, revFlash);
+}
+
+static void renderPageToCanvas(M5Canvas& c, int page, bool isRev, bool revFlash) {
+  (void)isRev;
+  switch (page) {
+    case 0: drawPage1Or2(c, false, revFlash); break;
+    case 1: drawPage1Or2(c, true,  revFlash); break;
+    case 2: drawPage3Pedal(c, revFlash);      break;
+    case 3:
+    default: drawPage4Road(c, revFlash);      break;
+  }
+}
+
+// 前方宣言
+static void renderPartialWidgets(bool revFlash, uint32_t nowMs);
+static void dumpCanDiagnosticToSerial();
+
+// =========================================================================
+// 画面転送・PPAハードウェア回転トランジション
+// =========================================================================
+static void pushSubCanvas(M5Canvas& src, int sx, int sy, int w, int h, int dx, int dy) {
+  uint16_t* sBuf = (uint16_t*)src.getBuffer();
+  if (!sBuf) return;
+  int sw = src.width();
+  int sh = src.height();
+  if (dx < 0) { sx -= dx; w += dx; dx = 0; }
+  if (dy < 0) { sy -= dy; h += dy; dy = 0; }
+  if (sx < 0) { dx -= sx; w += sx; sx = 0; }
+  if (sy < 0) { dy -= sy; h += sy; sy = 0; }
+  if (dx >= SCR_W || dy >= SCR_H || sx >= sw || sy >= sh) return;
+  if (dx + w > SCR_W) w = SCR_W - dx;
+  if (dy + h > SCR_H) h = SCR_H - dy;
+  if (sx + w > sw)    w = sw - sx;
+  if (sy + h > sh)    h = sh - sy;
+  if (w <= 0 || h <= 0) return;
+
+  if (blitPackBuf) {
+    M5.Display.waitDMA();
+    if (sx == 0 && w == sw) {
+      M5.Display.pushImage(dx, dy, w, h, (const lgfx::swap565_t*)(sBuf + (size_t)sy * sw));
+    } else {
+      for (int r = 0; r < h; r++) {
+        memcpy(blitPackBuf + (size_t)r * w, sBuf + (size_t)(sy + r) * sw + sx, (size_t)w * sizeof(uint16_t));
+      }
+      M5.Display.pushImage(dx, dy, w, h, (const lgfx::swap565_t*)blitPackBuf);
+    }
+    M5.Display.waitDMA();
+  } else {
+    for (int r = 0; r < h; r++) {
+      M5.Display.pushImage(dx, dy + r, w, 1, (const lgfx::swap565_t*)(sBuf + (size_t)(sy + r) * sw + sx));
+    }
+  }
+}
+
+static void blitWidgetNoTx(int dstX, int dstY, int w, int h) {
+  pushSubCanvas(sprWidget, 0, 0, w, h, dstX, dstY);
+}
+
+static void blitCanvasRect(M5Canvas& src, M5Canvas& dst,
+                           int sx, int sy, int w, int h, int dx, int dy) {
+  uint16_t* sBuf = (uint16_t*)src.getBuffer();
+  uint16_t* dBuf = (uint16_t*)dst.getBuffer();
+  if (!sBuf || !dBuf) return;
+  if (dx < 0) { sx -= dx; w += dx; dx = 0; }
+  if (dy < 0) { sy -= dy; h += dy; dy = 0; }
+  if (sx < 0) { dx -= sx; w += sx; sx = 0; }
+  if (sy < 0) { dy -= sy; h += sy; sy = 0; }
+  if (dx >= SCR_W || dy >= SCR_H || sx >= SCR_W || sy >= SCR_H) return;
+  if (dx + w > SCR_W) w = SCR_W - dx;
+  if (dy + h > SCR_H) h = SCR_H - dy;
+  if (sx + w > SCR_W) w = SCR_W - sx;
+  if (sy + h > SCR_H) h = SCR_H - sy;
+  if (w <= 0 || h <= 0) return;
+
+  for (int row = 0; row < h; row++) {
+    memcpy(dBuf + (size_t)(dy + row) * SCR_W + dx,
+           sBuf + (size_t)(sy + row) * SCR_W + sx,
+           (size_t)w * sizeof(uint16_t));
+  }
+}
+
+#if USE_ESP32P4_PPA
+// PPA ハードウェア SRM による中央スケーリング＋90度回転（毎フレームの CPU memcpy ゼロ！）
+static bool ppaPushAlignedScaledCentered(float scale) {
+  if (!(ppaReady && ppaEnabled && ppaSrmClient && dsiFrameBuf && ppaAlignedInBuf)) return false;
+
+  const size_t frameBytes = (size_t)SCR_W * SCR_H * sizeof(uint16_t);
+  int outW = clampi((int)floorf((float)SCR_H * scale), 16, SCR_H);
+  int outH = clampi((int)floorf((float)SCR_W * scale), 16, SCR_W);
+  int offX = ((SCR_H - outW) / 2) & ~1;
+  int offY = ((SCR_W - outH) / 2) & ~1;
+  if (offX + outW > SCR_H) offX = max(0, SCR_H - outW);
+  if (offY + outH > SCR_W) offY = max(0, SCR_W - outH);
+
+  ppa_srm_oper_config_t srm = {};
+  srm.in.buffer         = ppaAlignedInBuf;
+  srm.in.pic_w          = SCR_W;
+  srm.in.pic_h          = SCR_H;
+  srm.in.block_w        = SCR_W;
+  srm.in.block_h        = SCR_H;
+  srm.in.block_offset_x = 0;
+  srm.in.block_offset_y = 0;
+  srm.in.srm_cm         = PPA_SRM_COLOR_MODE_RGB565;
+
+  srm.out.buffer         = dsiFrameBuf;
+  srm.out.buffer_size    = frameBytes;
+  srm.out.pic_w          = SCR_H;
+  srm.out.pic_h          = SCR_W;
+  srm.out.block_offset_x = offX;
+  srm.out.block_offset_y = offY;
+  srm.out.srm_cm         = PPA_SRM_COLOR_MODE_RGB565;
+
+  srm.rotation_angle = ppaRot270 ? PPA_SRM_ROTATION_ANGLE_270 : PPA_SRM_ROTATION_ANGLE_90;
+  srm.scale_x        = scale;
+  srm.scale_y        = scale;
+  srm.rgb_swap       = false;
+  srm.byte_swap      = ppaByteSwap;
+  srm.mode           = PPA_TRANS_MODE_BLOCKING;
+
+  return (ppa_do_scale_rotate_mirror(ppaSrmClient, &srm) == ESP_OK);
+}
+#endif
+
+// 中央へ閉じて戻り → 新ページが中央から広がるトランジション
+// ・ppa=1: ESP32-P4 PPA ハードウェア縮小＆拡大（絵そのものが中央へ縮んで広がる超高速ズーム）
+// ・ppa=0: 高速黒カーテン収束＋差分リング展開（追加待ち時間ほぼゼロで中央から広がる）
+static void playCenterCollapseExpandTransition(int prevPage, int nextPage) {
+  bool isRev = (telem.rpm >= shiftLimitRpm);
+  renderPageToCanvas(sprPageCache[nextPage], nextPage, isRev, false);
+  pageCacheDirty[nextPage] = false;
+
+  uint32_t t0 = millis();
+
+#if USE_ESP32P4_PPA
+  if (ppaReady && ppaEnabled && ppaSrmClient && dsiFrameBuf && ppaAlignedInBuf) {
+    const size_t frameBytes = (size_t)SCR_W * SCR_H * sizeof(uint16_t);
+    bool ok = true;
+
+    // 1) 旧ページを中央へハードウェア縮小（1回だけ入力コピー＆キャッシュ同期）
+    if (prevPage >= 0 && prevPage < NUM_PAGES && sprPageCache[prevPage].getBuffer()) {
+      memcpy(ppaAlignedInBuf, sprPageCache[prevPage].getBuffer(), frameBytes);
+#if HAS_ESP_CACHE_MSYNC
+      esp_cache_msync(ppaAlignedInBuf, frameBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+#endif
+      static const float SHRINK_SCALES[4] = { 0.875f, 0.6875f, 0.50f, 0.25f };
+      int px0 = 0, py0 = 0, px1 = SCR_W, py1 = SCR_H;
+      for (int i = 0; i < 4; i++) {
+        float sc = SHRINK_SCALES[i];
+        int w  = (int)floorf((float)SCR_W * sc);
+        int h  = (int)floorf((float)SCR_H * sc);
+        int x0 = (SCR_W - w) / 2;
+        int y0 = (SCR_H - h) / 2;
+        int x1 = x0 + w;
+        int y1 = y0 + h;
+
+        // 前フレーム枠と今フレーム枠の差分外周4辺のみ黒クリア（チラつきゼロ）
+        M5.Display.waitDMA();
+        if (y0 > py0) M5.Display.fillRect(px0, py0, px1 - px0, y0 - py0 + 2, COL_BLACK);
+        if (y1 < py1) M5.Display.fillRect(px0, y1 - 2, px1 - px0, py1 - y1 + 2, COL_BLACK);
+        if (x0 > px0) M5.Display.fillRect(px0, y0, x0 - px0 + 2, y1 - y0, COL_BLACK);
+        if (x1 < px1) M5.Display.fillRect(x1 - 2, y0, px1 - x1 + 2, y1 - y0, COL_BLACK);
+        M5.Display.waitDMA();
+#if HAS_ESP_CACHE_MSYNC
+        esp_cache_msync(dsiFrameBuf, frameBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+#endif
+        if (!ppaPushAlignedScaledCentered(sc)) { ok = false; break; }
+        px0 = x0; py0 = y0; px1 = x1; py1 = y1;
+        yield();
+      }
+    }
+
+    // 2) 新ページを中央からハードウェア拡大展開
+    if (ok && sprPageCache[nextPage].getBuffer()) {
+      M5.Display.waitDMA();
+      M5.Display.fillScreen(COL_BLACK);
+      M5.Display.waitDMA();
+      memcpy(ppaAlignedInBuf, sprPageCache[nextPage].getBuffer(), frameBytes);
+#if HAS_ESP_CACHE_MSYNC
+      esp_cache_msync(dsiFrameBuf, frameBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+      esp_cache_msync(ppaAlignedInBuf, frameBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+#endif
+      static const float EXPAND_SCALES[7] = { 0.25f, 0.375f, 0.50f, 0.625f, 0.75f, 0.875f, 1.00f };
+      for (int i = 0; i < 7; i++) {
+        if (!ppaPushAlignedScaledCentered(EXPAND_SCALES[i])) { ok = false; break; }
+        yield();
+      }
+    }
+
+    if (ok) {
+      uint32_t elapsed = millis() - t0;
+      Serial.printf("[TRANS] P%d PPA Center-Zoom (11 frames) in %lums (%.1f ms/frame, ppa=1)\n",
+                    nextPage + 1, (unsigned long)elapsed, (float)elapsed / 11.0f);
+      return;
+    }
+    // 万が一PPA縮小拡大で失敗した場合はフル画面転送へ安全フォールバック
+    pushFullFrameFast(sprPageCache[nextPage]);
+    Serial.printf("[TRANS] P%d PPA fallback direct in %lums\n",
+                  nextPage + 1, (unsigned long)(millis() - t0));
+    return;
+  }
+#endif
+
+  // ソフト回転（ppa=0）時：高速黒カーテン中央収束 → 差分リング中央展開（重複転送ゼロ）
+  static const float CLOSE_STEPS[4] = { 0.75f, 0.48f, 0.22f, 0.0f };
+  int px0 = 0, py0 = 0, px1 = SCR_W, py1 = SCR_H;
+  for (int i = 0; i < 4; i++) {
+    int w  = (int)(SCR_W * CLOSE_STEPS[i]);
+    int h  = (int)(SCR_H * CLOSE_STEPS[i]);
+    int x0 = (SCR_W - w) / 2;
+    int y0 = (SCR_H - h) / 2;
+    int x1 = x0 + w;
+    int y1 = y0 + h;
+    M5.Display.waitDMA();
+    if (w == 0 || h == 0) {
+      M5.Display.fillRect(px0, py0, px1 - px0, py1 - py0, COL_BLACK);
+    } else {
+      if (y0 > py0) M5.Display.fillRect(px0, py0, px1 - px0, y0 - py0, COL_BLACK);
+      if (y1 < py1) M5.Display.fillRect(px0, y1,  px1 - px0, py1 - y1, COL_BLACK);
+      if (x0 > px0) M5.Display.fillRect(px0, y0,  x0 - px0,  y1 - y0,  COL_BLACK);
+      if (x1 < px1) M5.Display.fillRect(x1,  y0,  px1 - x1,  y1 - y0,  COL_BLACK);
+    }
+    M5.Display.waitDMA();
+    px0 = x0; py0 = y0; px1 = x1; py1 = y1;
+    yield();
+  }
+
+  // 中央から外側へ差分リングだけ転送（合計転送面積 = ちょうど1画面分）
+  static const float OPEN_STEPS[6] = { 0.24f, 0.42f, 0.60f, 0.76f, 0.90f, 1.00f };
+  M5Canvas& dstPage = sprPageCache[nextPage];
+  int ox0 = SCR_W / 2, oy0 = SCR_H / 2, ox1 = SCR_W / 2, oy1 = SCR_H / 2;
+  for (int i = 0; i < 6; i++) {
+    int w  = (i == 5) ? SCR_W : ((int)(SCR_W * OPEN_STEPS[i]) & ~1);
+    int h  = (i == 5) ? SCR_H : ((int)(SCR_H * OPEN_STEPS[i]) & ~1);
+    int x0 = (SCR_W - w) / 2;
+    int y0 = (SCR_H - h) / 2;
+    int x1 = x0 + w;
+    int y1 = y0 + h;
+
+    if (i == 0) {
+      pushSubCanvas(dstPage, x0, y0, w, h, x0, y0);
+    } else {
+      if (y0 < oy0) pushSubCanvas(dstPage, x0,  y0,  x1 - x0,  oy0 - y0, x0,  y0);
+      if (y1 > oy1) pushSubCanvas(dstPage, x0,  oy1, x1 - x0,  y1 - oy1, x0,  oy1);
+      if (x0 < ox0) pushSubCanvas(dstPage, x0,  oy0, ox0 - x0, oy1 - oy0, x0, oy0);
+      if (x1 > ox1) pushSubCanvas(dstPage, ox1, oy0, x1 - ox1, oy1 - oy0, ox1, oy0);
+    }
+    ox0 = x0; oy0 = y0; ox1 = x1; oy1 = y1;
+    yield();
+  }
+
+  Serial.printf("[TRANS] P%d Soft Center-Iris in %lums (ppa=0)\n",
+                nextPage + 1, (unsigned long)(millis() - t0));
 }
 
 static void switchPage(int nextPage) {
-  nextPage = (nextPage + 4) % 4;
-  if (nextPage == currentPage && !isTransitioning) return;
-  int fromPage = isTransitioning ? transToPage : currentPage;
-  bool isRevLimit = (telem.rpm >= shiftLimitRpm);
+  if (nextPage < 0) nextPage = NUM_PAGES - 1;
+  if (nextPage >= NUM_PAGES) nextPage = 0;
+  if (nextPage == currentPage) return;
+  int prevPage = currentPage;
+  int dir = (nextPage > currentPage) ? 1 : -1;
+  if (dir > 0) playToneUp(); else playToneDown();
 
-  // 事前キャッシュ済みなら待ち時間0ms
-  ensurePageCache(fromPage, isRevLimit);
-  ensurePageCache(nextPage, isRevLimit);
+  currentPage    = nextPage;
+  revFlashActive = false;
+  revFlashOn     = false;
 
-  transFromPage     = fromPage;
-  transToPage       = nextPage;
-  transFrameCnt     = 0;
-  transLeaveFrames  = 0;
-  transEnterFrames  = 0;
-  transPhase        = 0;
-  isTransitioning   = true;
-  currentPage       = nextPage;
-  headerVis         = (currentPage == 3) ? 0.0f : 1.0f;
-  if (currentPage == 3) { p4MenuOpen = true; p4MenuVis = 1.0f; }
-  staticDirty       = false;
+  playCenterCollapseExpandTransition(prevPage, currentPage);
   resetPartialCaches();
-
-  // P1〜P3間の遷移は上部コントロールバー(86px)だけ1回即更新
-  if (fromPage != 3 && nextPage != 3) {
-    M5.Display.startWrite();
-    M5.Display.setClipRect(0, 0, 1280, 86);
-    sprPageCache[nextPage].pushSprite(0, 0);
-    M5.Display.clearClipRect();
-    M5.Display.endWrite();
-  }
-
-  beepClick(1174, 30);
-  transStartMs      = millis();
-  transPhaseStartMs = transStartMs;
-}
-
-// --- 共通カード枠描画（グラデーション＋上端ハイライト） ---
-static void drawCardSolid(M5Canvas& c, int x, int y, int w, int h,
-                          uint16_t bg = COL_CARD_TOP, uint16_t brd = COL_BORDER, int r = 10) {
-  c.fillRoundRect(x, y, w, h, r, bg);
-  c.drawRoundRect(x, y, w, h, r, brd);
-  c.drawFastHLine(x + r, y + 1, w - r * 2, 0x424B);
-}
-
-// --- 最上段 15連シフトインジケーター（画面幅いっぱい・格納アニメーション連動） ---
-static void drawShiftAndCtrlHeader(M5Canvas& c, bool isRevLimit) {
-  int totalH = (int)(86.0f * headerVis + 0.5f);
-  if (totalH <= 2) return;
-  int yOff = totalH - 86; // 上からスライドイン/アウト
-
-  // 1) 15連シフトLED (y = yOff .. yOff+42)
-  c.fillRect(0, yOff, 1280, 42, COL_CARD_DARK);
-  c.drawFastHLine(0, yOff + 41, 1280, COL_SLATE_700);
-
-  int ledStartRpm = (shiftLimitRpm <= 3500) ? 1000 : 3000;
-  float ratio = clampf((float)(telem.rpm - ledStartRpm) / (float)max(1000, shiftLimitRpm - ledStartRpm), 0.0f, 1.0f);
-  int activeLeds = (int)(ratio * 15.0f);
-  bool blinkOn = ((millis() / 85) % 2) == 0;
-
-  const int gap = 6;
-  const int padX = 6;
-  const int ledW = (1280 - padX * 2 - gap * 14) / 15;
-  for (int i = 0; i < 15; i++) {
-    int lx = padX + i * (ledW + gap);
-    int ly = yOff + 5;
-    uint16_t col = COL_LED_OFF;
-    if (isRevLimit) {
-      col = blinkOn ? COL_RED_BRIGHT : 0x5002;
-    } else if (i < activeLeds) {
-      if (i < 5)       col = COL_GREEN;
-      else if (i < 10) col = COL_YELLOW;
-      else             col = COL_RED;
-    }
-    c.fillRoundRect(lx, ly, ledW, 32, 4, col);
-    if (col != COL_LED_OFF) {
-      c.drawFastHLine(lx + 3, ly + 2, ledW - 6, COL_WHITE);
-    }
-  }
-
-  // 2) コントロールバー (y = yOff+42 .. yOff+86)
-  int cy0 = yOff + 42;
-  c.fillRect(0, cy0, 1280, 44, 0x10A4);
-  c.drawFastHLine(0, cy0 + 43, 1280, COL_SLATE_700);
-
-  // タブコンテナ＋スライドピル
-  c.fillRoundRect(10, cy0 + 5, 488, 34, 8, COL_CARD_DARK);
-  c.drawRoundRect(10, cy0 + 5, 488, 34, 8, COL_SLATE_700);
-
-  static const char* tabLabels[4] = {"P1: RACE", "P2: G-BALL", "P3: PEDAL", "P4: STREET"};
-  static const int   tabX[4]      = {14, 134, 256, 376};
-  static const int   tabW[4]      = {116, 118, 116, 118};
-
-  // スライドピル補間
-  tabPillX = lerpf(tabPillX, (float)tabX[currentPage], 0.35f);
-  tabPillW = lerpf(tabPillW, (float)tabW[currentPage], 0.35f);
-  c.fillRoundRect((int)tabPillX, cy0 + 8, (int)tabPillW, 28, 6, COL_ROSE);
-
-  for (int i = 0; i < 4; i++) {
-    uint16_t col = (i == currentPage) ? COL_WHITE : COL_SLATE_400;
-    drawItalicText(c, tabLabels[i], tabX[i] + tabW[i] / 2, cy0 + 22, 16.0f, col, MC_DATUM);
-  }
-
-  // SHIFT [- 7000 +] & BRT 85%
-  c.fillRoundRect(548, cy0 + 6, 178, 32, 6, COL_BLACK);
-  c.drawRoundRect(548, cy0 + 6, 178, 32, 6, COL_SLATE_700);
-  drawItalicText(c, "SHIFT", 580, cy0 + 22, 13.0f, COL_SLATE_400, MC_DATUM);
-  c.fillRoundRect(610, cy0 + 10, 24, 24, 4, COL_SLATE_700);
-  drawItalicText(c, "-", 622, cy0 + 22, 16.0f, COL_WHITE, MC_DATUM);
-  char sbuf[12];
-  snprintf(sbuf, sizeof(sbuf), "%d", shiftLimitRpm);
-  drawItalicText(c, sbuf, 666, cy0 + 22, 17.0f, COL_CYAN, MC_DATUM);
-  c.fillRoundRect(696, cy0 + 10, 24, 24, 4, COL_SLATE_700);
-  drawItalicText(c, "+", 708, cy0 + 22, 16.0f, COL_WHITE, MC_DATUM);
-
-  c.fillRoundRect(736, cy0 + 6, 94, 32, 6, COL_BLACK);
-  c.drawRoundRect(736, cy0 + 6, 94, 32, 6, COL_SLATE_700);
-  drawItalicText(c, "BRT", 760, cy0 + 22, 13.0f, COL_SLATE_400, MC_DATUM);
-  snprintf(sbuf, sizeof(sbuf), "%d%%", brightnessPct);
-  drawItalicText(c, sbuf, 804, cy0 + 22, 17.0f, COL_AMBER, MC_DATUM);
-
-  // 右側：4段階 安心ステータスランプ＋MODE
-  uint16_t lCol = COL_EMERALD_BRD;
-  const char* lTxt = "ALL OK";
-  if (lampState == 0)      { lCol = COL_SLATE_700; lTxt = "BLE WAIT"; }
-  else if (lampState == 1) { lCol = COL_AMBER_BRD; lTxt = "PC WAIT";  }
-  else if (lampState == 3) { lCol = COL_ROSE;      lTxt = "REC ON";   }
-
-  c.fillRoundRect(1004, cy0 + 6, 128, 32, 6, lCol);
-  c.fillCircle(1020, cy0 + 22, 5, COL_WHITE);
-  drawItalicText(c, lTxt, 1076, cy0 + 22, 15.0f, COL_WHITE, MC_DATUM);
-
-  uint16_t mBg = isDemoMode ? COL_CYAN_DARK : 0x18E5;
-  c.fillRoundRect(1140, cy0 + 6, 130, 32, 6, mBg);
-  c.drawRoundRect(1140, cy0 + 6, 130, 32, 6, isDemoMode ? COL_CYAN : COL_SLATE_700);
-  drawItalicText(c, isDemoMode ? "MODE: DEMO" : "MODE: CAN", 1205, cy0 + 22, 15.0f,
-                 isDemoMode ? COL_CYAN : COL_SLATE_300, MC_DATUM);
-}
-
-// --- G-BALL 共通描画（P2 / P3共用） ---
-// --- G-BALL 共通描画（P2 / P3共用・アンチエイリアス円） ---
-static void drawGBallWidget(M5Canvas& c, int cx, int cy, int maxR) {
-  c.fillSmoothCircle(cx, cy, maxR, 0x0842);
-  c.drawCircle(cx, cy, maxR, 0x31C9);
-  c.drawCircle(cx, cy, (int)(maxR * 0.66f), 0x2127);
-  c.drawCircle(cx, cy, (int)(maxR * 0.33f), 0x2127);
-  c.drawFastHLine(cx - maxR, cy, maxR * 2, 0x2127);
-  c.drawFastVLine(cx, cy - maxR, maxR * 2, 0x2127);
-
-  // トレイル
-  for (int i = 0; i < gTrailCount; i++) {
-    int tx = cx + (int)(clampf(gTrail[i].x / 1.5f, -1.0f, 1.0f) * maxR);
-    int ty = cy - (int)(clampf(gTrail[i].y / 1.5f, -1.0f, 1.0f) * maxR);
-    c.fillSmoothCircle(tx, ty, (i > gTrailCount - 6) ? 4 : 2, COL_CYAN);
-  }
-
-  float lat = telem.latG - gZeroLat;
-  float lon = telem.lonG - gZeroLon;
-  int bx = cx + (int)(clampf(lat / 1.5f, -1.0f, 1.0f) * maxR);
-  int by = cy - (int)(clampf(lon / 1.5f, -1.0f, 1.0f) * maxR);
-
-  c.drawWideLine(cx, cy, bx, by, 3, COL_CYAN);
-  c.fillSmoothCircle(bx, by, 14, COL_WHITE);
-  c.fillSmoothCircle(bx, by, 12, COL_AMBER);
+  scheduleNvsSave();
 }
 
 // =========================================================================
-// PAGE 1: RACE (HTMLプレビュー 1:1 再現)
+// レブリミット案A：文字崩れゼロ復元＋1発転送バナーの高速パカパカ
 // =========================================================================
-static void drawPageP1(M5Canvas& c, int topY) {
-  char buf[32];
-  int dx = 0, dy = 0;
+static void drawRevBorderAndBannerOn() {
+  drawShiftLedBar(sprLedBar, 0, 15, true);
+  pushSubCanvas(sprLedBar, 0, 0, SCR_W, 40, 0, 0);
 
-  // 1) LAPカード (x=10, y=topY+10, w=202, h=190)
-  if (calcPartOffset(0, -150, -115, 0, dx, dy)) {
-    int x = 10 + dx, y = topY + 10 + dy, w = 202, h = 190;
-    c.fillRoundRect(x, y, w, h, 10, COL_AMBER_BG);
-    c.drawRoundRect(x, y, w, h, 10, COL_AMBER_BRD);
-    c.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 9, COL_AMBER_BRD);
-    drawItalicText(c, "LAP", x + 14, y + 18, 15.0f, COL_AMBER, ML_DATUM);
-    drawItalicText(c, "TAP: 0", x + w - 12, y + 18, 12.0f, COL_AMBER_LIGHT, MR_DATUM);
-    snprintf(buf, sizeof(buf), "%d", telem.lapCount);
-    drawItalicText(c, buf, x + w / 2, y + 112, 104.0f, COL_AMBER, MC_DATUM);
-  }
+  M5.Display.waitDMA();
+  const int T = REV_BORDER_T;
+  M5.Display.fillRect(0,         90,        SCR_W, T,                 COL_RED_BRIGHT);
+  M5.Display.fillRect(0,         SCR_H - T, SCR_W, T,                 COL_RED_BRIGHT);
+  M5.Display.fillRect(0,         90 + T,    T,     SCR_H - 90 - 2*T,  COL_RED_BRIGHT);
+  M5.Display.fillRect(SCR_W - T, 90 + T,    T,     SCR_H - 90 - 2*T,  COL_RED_BRIGHT);
+  M5.Display.waitDMA();
 
-  // 2) SPEEDカード (x=222, y=topY+10, w=413, h=190) — バーなし・右上RPM数字のみ
-  if (calcPartOffset(0, -55, -135, 25, dx, dy)) {
-    int x = 222 + dx, y = topY + 10 + dy, w = 413, h = 190;
-    drawCardSolid(c, x, y, w, h);
-    drawItalicText(c, "SPEED", x + 14, y + 20, 16.0f, COL_SLATE_400, ML_DATUM);
-    drawItalicText(c, "km/h", x + 84, y + 21, 13.0f, 0x6B8E, ML_DATUM);
-    snprintf(buf, sizeof(buf), "%d", telem.rpm);
-    drawItalicText(c, buf, x + w - 16, y + 24, 30.0f, COL_CYAN, MR_DATUM);
-    snprintf(buf, sizeof(buf), "%d", (int)(telem.speedKmh + 0.5f));
-    drawItalicText(c, buf, x + w / 2, y + 116, 126.0f, COL_WHITE, MC_DATUM);
-  }
+  sprWidget.fillRect(0, 0, REV_BANNER_W, REV_BANNER_H, COL_RED_BRIGHT);
+  sprWidget.drawRoundRect(0, 0, REV_BANNER_W, REV_BANNER_H, 14, COL_WHITE);
+  sprWidget.drawRoundRect(3, 3, REV_BANNER_W - 6, REV_BANNER_H - 6, 12, COL_WHITE);
+  sprWidget.drawRoundRect(6, 6, REV_BANNER_W - 12, REV_BANNER_H - 12, 10, COL_YELLOW);
 
-  // 3) LAP TIMERカード (x=10, y=topY+210, w=360, h=262)
-  if (calcPartOffset(0, -165, 10, 40, dx, dy)) {
-    int x = 10 + dx, y = topY + 210 + dy, w = 360, h = 262;
-    drawCardSolid(c, x, y, w, h);
-    drawItalicText(c, "LAP TIMER", x + 14, y + 22, 16.0f, COL_CYAN, ML_DATUM);
-    c.fillRoundRect(x + w - 92, y + 10, 80, 24, 5, COL_CARD_DARK);
-    c.drawRoundRect(x + w - 92, y + 10, 80, 24, 5, COL_SLATE_700);
-    snprintf(buf, sizeof(buf), "%dm", telem.lapDistM);
-    drawItalicText(c, buf, x + w - 52, y + 22, 14.0f, COL_SLATE_300, MC_DATUM);
+  drawFittedItalicText(sprWidget, "SHIFT UP!", REV_BANNER_W / 2, 50,
+                       68.0f, REV_BANNER_W - 36, COL_WHITE, DATUM_MC);
 
-    formatLapTime(buf, sizeof(buf), telem.lapTimeSec);
-    drawItalicText(c, buf, x + w / 2, y + 132, 72.0f, COL_WHITE, MC_DATUM);
+  char sub[40];
+  snprintf(sub, sizeof(sub), "GEAR %s   |   %d RPM", gearToStr(telem.gear), telem.rpm);
+  drawFittedItalicText(sprWidget, sub, REV_BANNER_W / 2, 106,
+                       28.0f, REV_BANNER_W - 40, COL_YELLOW, DATUM_MC);
 
-    drawItalicText(c, "TARGET: 1'13.50", x + 14, y + h - 18, 14.0f, COL_SLATE_400, ML_DATUM);
-    drawItalicText(c, "SECTOR 3", x + w - 14, y + h - 18, 14.0f, COL_CYAN, MR_DATUM);
-  }
-
-  // 4) BEST Δ ソリッド3Dカード (x=380, y=topY+210, w=255, h=262)
-  if (calcPartOffset(0, -45, 35, 55, dx, dy)) {
-    int x = 380 + dx, y = topY + 210 + dy, w = 255, h = 262;
-    bool fast = (telem.deltaSec <= 0.0f);
-    uint16_t bg  = fast ? COL_BLUE : COL_ROSE;
-    uint16_t brd = fast ? COL_BLUE_LIGHT : COL_ROSE_LIGHT;
-    c.fillRoundRect(x, y, w, h, 12, bg);
-    c.drawRoundRect(x, y, w, h, 12, brd);
-    c.drawFastHLine(x + 12, y + 2, w - 24, COL_WHITE);
-
-    drawItalicText(c, "BEST D", x + 14, y + 22, 18.0f, COL_WHITE, ML_DATUM);
-    c.fillRoundRect(x + w - 98, y + 10, 88, 24, 4, fast ? COL_BLUE_DARK : 0xA007);
-    drawItalicText(c, "REF: BEST", x + w - 54, y + 22, 15.0f, COL_WHITE, MC_DATUM);
-
-    formatDelta(buf, sizeof(buf), telem.deltaSec);
-    drawItalicText(c, buf, x + w / 2, y + 134, 66.0f, COL_WHITE, MC_DATUM);
-    drawItalicText(c, fast ? "FASTER TIME" : "SLOWER TIME", x + w / 2, y + h - 18, 15.0f, COL_WHITE, MC_DATUM);
-  }
-
-  // 5) 下段3枚 (y=topY+482, h=142, w=201ずつ)
-  if (calcPartOffset(0, -145, 125, 30, dx, dy)) {
-    int x = 10 + dx, y = topY + 482 + dy, w = 201, h = 142;
-    drawCardSolid(c, x, y, w, h);
-    drawItalicText(c, "WATER TEMP", x + 12, y + 18, 13.0f, COL_SLATE_400, ML_DATUM);
-    snprintf(buf, sizeof(buf), "%d C", (int)(telem.waterTempC + 0.5f));
-    drawItalicText(c, buf, x + w / 2, y + 74, 54.0f, COL_EMERALD, MC_DATUM);
-    c.fillRoundRect(x + 12, y + h - 20, w - 24, 9, 4, 0x18E5);
-    int fw = (int)((w - 24) * clampf((telem.waterTempC - 40.0f) / 90.0f, 0.0f, 1.0f));
-    c.fillRoundRect(x + 12, y + h - 20, fw, 9, 4, COL_EMERALD);
-  }
-  if (calcPartOffset(0, -65, 140, 50, dx, dy)) {
-    int x = 221 + dx, y = topY + 482 + dy, w = 201, h = 142;
-    drawCardSolid(c, x, y, w, h);
-    drawItalicText(c, "SESSION TIMER", x + 12, y + 18, 13.0f, COL_AMBER, ML_DATUM);
-    snprintf(buf, sizeof(buf), "%02d:%02d", telem.sessionSec / 60, telem.sessionSec % 60);
-    drawItalicText(c, buf, x + w / 2, y + 74, 48.0f, COL_AMBER_LIGHT, MC_DATUM);
-    drawItalicText(c, "RUNNING", x + w / 2, y + h - 16, 13.0f, COL_SLATE_400, MC_DATUM);
-  }
-  if (calcPartOffset(0, -15, 140, 70, dx, dy)) {
-    int x = 432 + dx, y = topY + 482 + dy, w = 203, h = 142;
-    drawCardSolid(c, x, y, w, h);
-    drawItalicText(c, "CLOCK", x + 12, y + 22, 13.0f, COL_CYAN, ML_DATUM);
-    snprintf(buf, sizeof(buf), "%02d:%02d", telem.clockHour, telem.clockMin);
-    drawItalicText(c, buf, x + w - 12, y + 24, 26.0f, COL_WHITE, MR_DATUM);
-    c.drawFastHLine(x + 12, y + 44, w - 24, 0x2127);
-    drawItalicText(c, "FUEL", x + 12, y + 84, 14.0f, COL_SLATE_400, ML_DATUM);
-    snprintf(buf, sizeof(buf), "%d%%", (int)(telem.fuelPct + 0.5f));
-    drawItalicText(c, buf, x + w - 12, y + 84, 38.0f, COL_EMERALD, MR_DATUM);
-    c.fillRoundRect(x + 12, y + h - 20, w - 24, 9, 4, 0x18E5);
-    int fw = (int)((w - 24) * clampf(telem.fuelPct / 100.0f, 0.0f, 1.0f));
-    c.fillRoundRect(x + 12, y + h - 20, fw, 9, 4, COL_EMERALD);
-  }
-
-  // 6) 右カラム: SECTOR BOARD (x=645, y=topY+10, w=625, h=614)
-  if (calcPartOffset(0, 175, 0, 20, dx, dy)) {
-    int x = 645 + dx, y = topY + 10 + dy, w = 625, h = 614;
-    drawCardSolid(c, x, y, w, h, COL_CARD_BOT);
-
-    c.fillRoundRect(x + 14, y + 12, 8, 30, 2, COL_CYAN);
-    drawItalicText(c, "SECTOR BOARD", x + 30, y + 27, 22.0f, COL_WHITE, ML_DATUM);
-
-    // 光るCIRCUITバッジ（文字と枠を大きくして視認性向上）
-    c.fillRoundRect(x + w - 364, y + 6, 350, 40, 6, COL_CYAN_DARK);
-    c.drawRoundRect(x + w - 364, y + 6, 350, 40, 6, COL_CYAN);
-    c.drawRoundRect(x + w - 363, y + 7, 348, 38, 5, COL_CYAN);
-    snprintf(buf, sizeof(buf), "CIRCUIT: %s", CIRCUITS[circuitIdx].name);
-    drawItalicText(c, buf, x + w - 189, y + 26, 26.0f, COL_CYAN, MC_DATUM);
-    c.drawFastHLine(x + 14, y + 52, w - 28, 0x2127);
-
-    struct RowDef {
-      const char* lbl;
-      float tVal;
-      float dVal;
-      uint16_t rowBg;
-      uint16_t rowBrd;
-      uint16_t lblCol;
-      uint16_t valCol;
-      bool hasDelta;
-      const char* tag;
-    };
-    RowDef rows[6] = {
-      {"S3",   telem.s3Sec,      telem.ds3,      0x10A4, 0x2127, COL_SLATE_300, COL_WHITE,       true,  ""},
-      {"S2",   telem.s2Sec,      telem.ds2,      0x10A4, 0x2127, COL_SLATE_300, COL_WHITE,       true,  ""},
-      {"S1",   telem.s1Sec,      telem.ds1,      0x10A4, 0x2127, COL_CYAN,      COL_WHITE,       true,  ""},
-      {"LAST", telem.lastLapSec, telem.deltaSec, 0x10A4, 0x31C9, COL_SLATE_400, COL_AMBER_LIGHT, true,  ""},
-      {"BEST", telem.bestLapSec, 0.0f,           COL_EMERALD_BG, COL_EMERALD_BRD, COL_EMERALD, 0x6759, false, "SESSION BEST"},
-      {"OPT.", telem.optLapSec,  0.0f,           COL_CYAN_DARK,  COL_CYAN,        COL_CYAN,    0x779F, false, "IDEAL LAP"}
-    };
-
-    for (int i = 0; i < 6; i++) {
-      int ry = y + 60 + i * 91;
-      int rh = 82;
-      c.fillRoundRect(x + 14, ry, w - 28, rh, 8, rows[i].rowBg);
-      c.drawRoundRect(x + 14, ry, w - 28, rh, 8, rows[i].rowBrd);
-
-      // ラベルをセクタタイムと同等サイズ(44px)に拡大し、重ならないようタイム位置を微調整
-      drawItalicText(c, rows[i].lbl, x + 24, ry + rh / 2, 44.0f, rows[i].lblCol, ML_DATUM);
-      formatLapTime(buf, sizeof(buf), rows[i].tVal);
-      drawItalicText(c, buf, x + 312, ry + rh / 2, 46.0f, rows[i].valCol, MC_DATUM);
-
-      if (rows[i].hasDelta) {
-        bool fast = (rows[i].dVal <= 0.0f);
-        uint16_t bBg  = fast ? COL_BLUE : COL_ROSE;
-        uint16_t bBrd = fast ? COL_BLUE_LIGHT : COL_ROSE_LIGHT;
-        int bx = x + w - 166;
-        c.fillRoundRect(bx, ry + 13, 140, 56, 8, bBg);
-        c.drawRoundRect(bx, ry + 13, 140, 56, 8, bBrd);
-        formatDelta(buf, sizeof(buf), rows[i].dVal);
-        drawItalicText(c, buf, bx + 70, ry + rh / 2, 30.0f, COL_WHITE, MC_DATUM);
-      } else {
-        int bx = x + w - 166;
-        c.fillRoundRect(bx, ry + 22, 140, 38, 6, rows[i].rowBg);
-        c.drawRoundRect(bx, ry + 22, 140, 38, 6, rows[i].rowBrd);
-        drawItalicText(c, rows[i].tag, bx + 70, ry + rh / 2, 17.5f, rows[i].valCol, MC_DATUM);
-      }
-    }
-  }
+  blitWidgetNoTx(REV_BANNER_X, REV_BANNER_Y, REV_BANNER_W, REV_BANNER_H);
 }
 
-// =========================================================================
-// PAGE 2: G-BALL (HTMLプレビュー 1:1 再現)
-// =========================================================================
-static void drawPageP2(M5Canvas& c, int topY) {
-  char buf[32];
-  int dx = 0, dy = 0;
-
-  // 左カラム (x=10, w=625)
-  if (calcPartOffset(1, -175, 0, 0, dx, dy)) {
-    int x = 10 + dx, y = topY + 10 + dy, w = 625, h = 614;
-    drawCardSolid(c, x, y, w, h);
-    drawItalicText(c, "TIMING & SECTORS", x + 16, y + 24, 20.0f, COL_CYAN, ML_DATUM);
-    drawItalicText(c, CIRCUITS[circuitIdx].name, x + w - 16, y + 24, 24.0f, COL_CYAN, MR_DATUM);
-    c.drawFastHLine(x + 14, y + 44, w - 28, 0x2127);
-
-    // SPEED
-    c.fillRoundRect(x + 16, y + 60, w - 32, 122, 8, 0x10A4);
-    c.drawRoundRect(x + 16, y + 60, w - 32, 122, 8, 0x2127);
-    drawItalicText(c, "SPEED", x + 34, y + 121, 22.0f, COL_SLATE_400, ML_DATUM);
-    snprintf(buf, sizeof(buf), "%d km/h", (int)(telem.speedKmh + 0.5f));
-    drawItalicText(c, buf, x + w - 34, y + 121, 56.0f, COL_WHITE, MR_DATUM);
-
-    // LAST LAP
-    c.fillRoundRect(x + 16, y + 198, w - 32, 122, 8, 0x10A4);
-    c.drawRoundRect(x + 16, y + 198, w - 32, 122, 8, 0x2127);
-    drawItalicText(c, "LAST LAP", x + 34, y + 259, 22.0f, COL_SLATE_400, ML_DATUM);
-    formatLapTime(buf, sizeof(buf), telem.lastLapSec);
-    drawItalicText(c, buf, x + w - 34, y + 259, 50.0f, COL_AMBER_LIGHT, MR_DATUM);
-
-    // BEST LAP
-    c.fillRoundRect(x + 16, y + 336, w - 32, 122, 8, COL_EMERALD_BG);
-    c.drawRoundRect(x + 16, y + 336, w - 32, 122, 8, COL_EMERALD_BRD);
-    drawItalicText(c, "BEST LAP", x + 34, y + 397, 22.0f, COL_EMERALD, ML_DATUM);
-    formatLapTime(buf, sizeof(buf), telem.bestLapSec);
-    drawItalicText(c, buf, x + w - 34, y + 397, 52.0f, 0x6759, MR_DATUM);
-
-    // BEST Δ
-    bool fast = (telem.deltaSec <= 0.0f);
-    c.fillRoundRect(x + 16, y + 474, w - 32, 122, 8, fast ? 0x0931 : 0x5002);
-    c.drawRoundRect(x + 16, y + 474, w - 32, 122, 8, fast ? COL_BLUE_LIGHT : COL_ROSE_LIGHT);
-    drawItalicText(c, "BEST D", x + 34, y + 535, 22.0f, COL_BLUE_LIGHT, ML_DATUM);
-    formatDelta(buf, sizeof(buf), telem.deltaSec);
-    drawItalicText(c, buf, x + w - 34, y + 535, 54.0f, COL_WHITE, MR_DATUM);
-  }
-
-  // 右カラム: 大画面 G-FORCE MONITOR (x=645, w=625)
-  if (calcPartOffset(1, 175, 0, 25, dx, dy)) {
-    int x = 645 + dx, y = topY + 10 + dy, w = 625, h = 614;
-    drawCardSolid(c, x, y, w, h);
-    drawItalicText(c, "G-FORCE MONITOR", x + 16, y + 24, 18.0f, COL_AMBER, ML_DATUM);
-    float gTot = hypotf(telem.latG - gZeroLat, telem.lonG - gZeroLon);
-    snprintf(buf, sizeof(buf), "%.2f G", gTot);
-    drawItalicText(c, buf, x + w - 16, y + 24, 24.0f, COL_WHITE, MR_DATUM);
-    c.drawFastHLine(x + 14, y + 44, w - 28, 0x2127);
-
-    drawGBallWidget(c, x + w / 2, y + 298, 210);
-
-    c.fillRoundRect(x + 16, y + h - 62, w - 32, 48, 8, COL_CARD_DARK);
-    c.drawRoundRect(x + 16, y + h - 62, w - 32, 48, 8, 0x2127);
-    drawItalicText(c, "LAT / LONG G", x + 30, y + h - 38, 15.0f, COL_SLATE_400, ML_DATUM);
-    float lat = telem.latG - gZeroLat;
-    float lon = telem.lonG - gZeroLon;
-    snprintf(buf, sizeof(buf), "%s %.2f G / %s %.2f G",
-             (lat >= 0 ? "R" : "L"), fabsf(lat), (lon >= 0 ? "ACC" : "BRK"), fabsf(lon));
-    drawItalicText(c, buf, x + w - 30, y + h - 38, 24.0f, COL_CYAN, MR_DATUM);
-  }
-}
-
-// =========================================================================
-// PAGE 3: PEDAL (極太ペダル＆薄型ステアリング＋大型Gボール)
-// =========================================================================
-static void drawPageP3(M5Canvas& c, int topY) {
-  char buf[32];
-  int dx = 0, dy = 0;
-
-  // 上段3カード (h=92, y=topY+10)
-  if (calcPartOffset(2, -145, -120, 0, dx, dy)) {
-    int x = 10 + dx, y = topY + 10 + dy, w = 413, h = 92;
-    drawCardSolid(c, x, y, w, h);
-    drawItalicText(c, "LAP TIMER", x + 16, y + 20, 13.0f, COL_CYAN, ML_DATUM);
-    formatLapTime(buf, sizeof(buf), telem.lapTimeSec);
-    drawItalicText(c, buf, x + 16, y + 58, 38.0f, COL_WHITE, ML_DATUM);
-    bool fast = (telem.deltaSec <= 0.0f);
-    c.fillRoundRect(x + w - 134, y + 20, 118, 52, 8, fast ? COL_BLUE : COL_ROSE);
-    formatDelta(buf, sizeof(buf), telem.deltaSec);
-    drawItalicText(c, buf, x + w - 75, y + 46, 26.0f, COL_WHITE, MC_DATUM);
-  }
-  if (calcPartOffset(2, 0, -140, 25, dx, dy)) {
-    int x = 433 + dx, y = topY + 10 + dy, w = 520, h = 92;
-    drawCardSolid(c, x, y, w, h, 0x0910, COL_BLUE_LIGHT);
-    snprintf(buf, sizeof(buf), "%d", (int)(telem.speedKmh + 0.5f));
-    drawItalicText(c, buf, x + 22, y + 48, 72.0f, COL_WHITE, ML_DATUM);
-    drawItalicText(c, "km/h", x + 195, y + 62, 18.0f, COL_CYAN, ML_DATUM);
-    drawItalicText(c, "GEAR", x + w - 34, y + 20, 13.0f, COL_SLATE_400, MR_DATUM);
-    snprintf(buf, sizeof(buf), "%d", telem.gear);
-    drawItalicText(c, buf, x + w - 30, y + 58, 50.0f, COL_AMBER, MR_DATUM);
-  }
-  if (calcPartOffset(2, 145, -120, 45, dx, dy)) {
-    int x = 963 + dx, y = topY + 10 + dy, w = 307, h = 92;
-    drawCardSolid(c, x, y, w, h);
-    drawItalicText(c, "WATER", x + 76, y + 24, 13.0f, COL_SLATE_400, MC_DATUM);
-    snprintf(buf, sizeof(buf), "%dC", (int)(telem.waterTempC + 0.5f));
-    drawItalicText(c, buf, x + 76, y + 58, 32.0f, COL_EMERALD, MC_DATUM);
-    c.drawFastVLine(x + w / 2, y + 18, h - 36, 0x2127);
-    drawItalicText(c, "FUEL", x + 230, y + 24, 13.0f, COL_SLATE_400, MC_DATUM);
-    snprintf(buf, sizeof(buf), "%d%%", (int)(telem.fuelPct + 0.5f));
-    drawItalicText(c, buf, x + 230, y + 58, 32.0f, COL_AMBER_LIGHT, MC_DATUM);
-  }
-
-  // 下段左: 薄型ステアリングリング＋大型G-BALL (x=10, w=518, h=512)
-  if (calcPartOffset(2, -165, 110, 30, dx, dy)) {
-    int x = 10 + dx, y = topY + 112 + dy, w = 518, h = 512;
-    drawCardSolid(c, x, y, w, h);
-    drawItalicText(c, "STEERING & G-BALL", x + 16, y + 22, 16.0f, COL_SLATE_400, ML_DATUM);
-    snprintf(buf, sizeof(buf), "%+.0f deg", telem.steerDeg);
-    drawItalicText(c, buf, x + w - 16, y + 22, 24.0f, COL_CYAN, MR_DATUM);
-
-    int scx = x + w / 2;
-    int scy = y + 272;
-    int sR  = 196;
-    c.fillArc(scx, scy, sR - 9, sR, 0, 360, 0x6B8E);
-    // 赤マーカーは部分更新側でのみ描画する（静的キャッシュに残ると遷移後に二重表示になるため）
-
-    drawGBallWidget(c, scx, scy, 152);
-  }
-
-  // 下段右: 極太 BRAKE & THROTTLE (x=538, w=732, h=512)
-  if (calcPartOffset(2, 165, 110, 55, dx, dy)) {
-    int x = 538 + dx, y = topY + 112 + dy, w = 732, h = 512;
-    drawCardSolid(c, x, y, w, h);
-
-    int colW = (w - 30) / 2; // 351pxずつ
-    int bx = x + 10;
-    int tx = bx + colW + 10;
-    int by = y + 10;
-    int bh = h - 20;
-
-    // BRAKE
-    c.fillRoundRect(bx, by, colW, bh, 8, COL_CARD_DARK);
-    c.drawRoundRect(bx, by, colW, bh, 8, COL_ROSE);
-    c.drawRoundRect(bx + 1, by + 1, colW - 2, bh - 2, 7, COL_ROSE);
-    c.fillRoundRect(bx + 10, by + 10, colW - 20, 44, 6, COL_BLACK);
-    drawItalicText(c, "BRAKE", bx + 22, by + 32, 24.0f, COL_ROSE, ML_DATUM);
-    snprintf(buf, sizeof(buf), "%.1f MPa", telem.brakeMpa);
-    drawItalicText(c, buf, bx + colW - 20, by + 32, 24.0f, COL_AMBER, MR_DATUM);
-
-    int barTop = by + 64, barH = bh - 144, barW = colW - 20;
-    c.fillRoundRect(bx + 10, barTop, barW, barH, 6, 0x10A4);
-    int bFill = (int)(clampf(telem.brakePct / 100.0f, 0.0f, 1.0f) * barH);
-    if (bFill > 0) c.fillRoundRect(bx + 12, barTop + barH - bFill, barW - 4, bFill, 5, COL_ROSE);
-    int pkY = barTop + barH - (int)(clampf(telem.brakePeakPct / 100.0f, 0.0f, 1.0f) * barH);
-    c.fillRect(bx + 10, pkY - 4, barW, 8, COL_AMBER);
-
-    snprintf(buf, sizeof(buf), "%d%%", (int)(telem.brakePct + 0.5f));
-    drawItalicText(c, buf, bx + colW / 2, by + bh - 40, 62.0f, COL_ROSE_LIGHT, MC_DATUM);
-
-    // THROTTLE
-    c.fillRoundRect(tx, by, colW, bh, 8, COL_CARD_DARK);
-    c.drawRoundRect(tx, by, colW, bh, 8, COL_EMERALD_BRD);
-    c.drawRoundRect(tx + 1, by + 1, colW - 2, bh - 2, 7, COL_EMERALD_BRD);
-    c.fillRoundRect(tx + 10, by + 10, colW - 20, 44, 6, COL_BLACK);
-    drawItalicText(c, "THROTTLE", tx + 22, by + 32, 24.0f, COL_EMERALD, ML_DATUM);
-    drawItalicText(c, "TPS", tx + colW - 20, by + 32, 18.0f, COL_SLATE_400, MR_DATUM);
-
-    c.fillRoundRect(tx + 10, barTop, barW, barH, 6, 0x10A4);
-    int tFill = (int)(clampf(telem.throttlePct / 100.0f, 0.0f, 1.0f) * barH);
-    if (tFill > 0) c.fillRoundRect(tx + 12, barTop + barH - tFill, barW - 4, tFill, 5, COL_GREEN);
-
-    snprintf(buf, sizeof(buf), "%d%%", (int)(telem.throttlePct + 0.5f));
-    drawItalicText(c, buf, tx + colW / 2, by + bh - 40, 62.0f, COL_EMERALD, MC_DATUM);
-  }
-}
-
-// =========================================================================
-// PAGE 4: STREET (ホワイトメーター・同心円アーク・箱なしメニュー)
-// =========================================================================
-static void drawPageP4(M5Canvas& c, bool isRevLimit) {
-  char buf[32];
-  int dx = 0, dy = 0;
-  c.fillRect(0, 0, 1280, 720, COL_BLACK);
-
-  // タコメーター中心 (HTML完全準拠: cx=926, cy=360)
-  const int tcx = 926;
-  const int tcy = 360;
-
-  // 1) 左側：箱感ゼロのシームレスメニュー＆外気温・時計
-  if (calcPartOffset(3, -185, 0, 20, dx, dy)) {
-    int mx = 26 + dx;
-    int my = dy;
-
-    // 左端の繊細な円弧ライン装飾
-    c.drawArc(mx + 250, 360 + my, 270, 268, 130, 230, 0x6B8E);
-
-    // 外気温（56px大文字）
-    drawItalicText(c, "OUTSIDE", mx + 54, 52 + my, 16.0f, COL_SLATE_400, ML_DATUM);
-    snprintf(buf, sizeof(buf), "%d C", (int)(telem.ambientTempC + 0.5f));
-    drawItalicText(c, buf, mx + 148, 52 + my, 52.0f, COL_WHITE, ML_DATUM);
-
-    // メニュー本体（タコメータータップで滑らかに開閉）
-    if (p4MenuVis > 0.05f) {
-      int slideX = (int)((1.0f - p4MenuVis) * -40.0f);
-      int bx = mx + slideX;
-
-      drawJpText(c, "メニュー", bx + 32, 124 + my, 0.85f, COL_SLATE_400, ML_DATUM);
-      c.drawFastHLine(bx + 20, 144 + my, 495, 0x31C9);
-
-      static const char* rowTitles[6] = {
-        "RACE ダッシュ",
-        "Revインジケータ",
-        "車両状態",
-        "G-BALL",
-        "PEDAL",
-        "ピット通信"
-      };
-      char badges[6][20];
-      snprintf(badges[0], sizeof(badges[0]), "P1");
-      snprintf(badges[1], sizeof(badges[1]), "%d", shiftLimitRpm);
-      snprintf(badges[2], sizeof(badges[2]), "%dC / %.1f", (int)telem.oilTempC, telem.oilPressBar);
-      snprintf(badges[3], sizeof(badges[3]), "P2");
-      snprintf(badges[4], sizeof(badges[4]), "P3");
-      snprintf(badges[5], sizeof(badges[5]), "%s",
-               (lampState == 3) ? "REC ON" : (lampState == 2) ? "ALL OK" : (lampState == 1) ? "PC WAIT" : "BLE WAIT");
-
-      for (int i = 0; i < 6; i++) {
-        int ry = 148 + i * 70 + my;
-        bool active = (i == p4SelectedRow);
-        if (active) {
-          c.fillRect(bx + 12, ry, 508, 34, 0xE73C);
-          c.fillRect(bx + 12, ry + 34, 508, 34, 0xBDF7);
-          c.drawFastHLine(bx + 12, ry, 508, COL_WHITE);
-        } else {
-          c.drawFastHLine(bx + 18, ry + 67, 498, 0x296A);
-        }
-
-        drawJpText(c, rowTitles[i], bx + 28, ry + 34, 1.15f, active ? COL_BLACK : COL_OFFWHITE, ML_DATUM);
-
-        uint16_t bBg = (i == 5) ? ((lampState == 3) ? COL_ROSE : COL_EMERALD_BRD) : 0x10A4;
-        uint16_t bFg = (i == 1) ? COL_CYAN : (i == 3) ? COL_AMBER : (i == 4) ? COL_EMERALD : COL_WHITE;
-        int bw = (i == 2) ? 136 : (i == 5) ? 106 : (i == 1) ? 92 : 60;
-        c.fillRoundRect(bx + 492 - bw, ry + 14, bw, 40, 6, bBg);
-        drawItalicText(c, badges[i], bx + 492 - bw / 2, ry + 34, 22.0f, bFg, MC_DATUM);
-        drawItalicText(c, ">", bx + 508, ry + 34, 24.0f, active ? COL_BLACK : COL_SLATE_400, MC_DATUM);
-      }
-    }
-
-    // 下部：デジタル時計（56px大文字）
-    snprintf(buf, sizeof(buf), "%02d:%02d", telem.clockHour, telem.clockMin);
-    drawItalicText(c, buf, mx + 54, 668 + my, 54.0f, COL_WHITE, ML_DATUM);
-  }
-
-  // 2) 先に右側：特大ホワイトタコメーター (620x620, 中心 926, 360) を描画
-  //    （※黒四隅が左側の水温・燃料アークを塗りつぶさないよう必ず先に描く）
-  if (calcPartOffset(3, 195, 0, 0, dx, dy)) {
-    int cx = tcx + dx;
-    int cy = tcy + dy;
-
-    sprTachoBg.pushSprite(&c, cx - 310, cy - 310);
-
-    // 初期針は黒コア外側 (178..255) のみに描き、黒円内に青い根元が残らないようにする
-    // （キャッシュ生成時は針なしで描き、実表示直後の部分更新で最初の針を描く）
-    snprintf(buf, sizeof(buf), "%d", (int)(telem.speedKmh + 0.5f));
-    drawItalicText(c, buf, cx, cy - 78, 108.0f, COL_WHITE, MC_DATUM);
-    drawItalicText(c, "km/h", cx, cy - 18, 18.0f, COL_SLATE_400, MC_DATUM);
-
-    c.drawFastHLine(cx - 84, cy - 2, 168, COL_SLATE_700);
-
-    char gStr[4];
-    if (telem.gear <= 0) snprintf(gStr, sizeof(gStr), "N");
-    else snprintf(gStr, sizeof(gStr), "%d", telem.gear);
-    drawItalicText(c, gStr, cx - 36, cy + 46, 82.0f, COL_WHITE, MC_DATUM);
-
-    c.fillRoundRect(cx + 12, cy + 28, 86, 30, 4, COL_WHITE);
-    drawItalicText(c, "SPORT", cx + 55, cy + 43, 17.0f, COL_BLACK, MC_DATUM);
-
-    snprintf(buf, sizeof(buf), "TRIP A  %.1f km", telem.tripKm);
-    drawItalicText(c, buf, cx, cy + 108, 18.0f, COL_SLATE_300, MC_DATUM);
-    drawItalicText(c, "x1000 r/min", cx, cy + 136, 14.0f, 0x6B8E, MC_DATUM);
-  }
-
-  // 3) 後に中央左：右タコメーターと完全同心円の湾曲アークゲージ（水温上・燃料下）を描画
-  if (calcPartOffset(3, -40, -110, 45, dx, dy)) {
-    int ax = tcx + dx;
-    int ay = tcy + dy;
-
-    // 水温側（上：192°→242°, R=303..321, 外周ガイドR=333..335）
-    c.drawArc(ax, ay, 335, 333, 192, 242, 0x52AA);
-    c.fillArc(ax, ay, 321, 303, 192, 242, 0x296A);
-    float wPct = clampf((telem.waterTempC - 40.0f) / 90.0f, 0.0f, 1.0f);
-    c.fillArc(ax, ay, 321, 303, 192, 192 + 50.0f * wPct, COL_OFFWHITE);
-    drawItalicText(c, "130C", ax - 175, 48 + dy, 26.0f, COL_OFFWHITE, MC_DATUM);
-    drawItalicText(c, "40",   ax - 350, 324 + dy, 26.0f, COL_SLATE_300, MC_DATUM);
-
-    // 燃料側（下：118°→168°, R=303..321, 外周ガイドR=333..335）
-    c.drawArc(ax, ay, 335, 333, 118, 168, 0x52AA);
-    c.fillArc(ax, ay, 321, 303, 118, 168, 0x296A);
-    float fPct = clampf(telem.fuelPct / 100.0f, 0.0f, 1.0f);
-    c.fillArc(ax, ay, 321, 303, 118, 118 + 50.0f * fPct, COL_OFFWHITE);
-    drawItalicText(c, "1/1", ax - 352, 418 + dy, 26.0f, COL_SLATE_300, MC_DATUM);
-    drawItalicText(c, "E",   ax - 146, 680 + dy, 28.0f, COL_OFFWHITE, MC_DATUM);
-  }
-}
-
-// --- 小スプライト(sprWidget)の指定領域だけを画面へ安全・高速転送 ---
-static void pollTouch(); // 前方宣言（描画の合間にもタッチを取りこぼさない）
-
-static void blitWidget(int dstX, int dstY, int w, int h) {
-  M5.Display.startWrite();
-  M5.Display.setClipRect(dstX, dstY, w, h);
-  sprWidget.pushSprite(dstX, dstY);
-  M5.Display.clearClipRect();
-  M5.Display.endWrite();
-  pollTouch();
-}
-
-// --- フルフレーム描画（アニメ中は全体更新、通常時は差分部分更新で爆速動作） ---
-static void renderPartialWidgets(bool isRevLimit, int topY) {
-  char buf[32];
-
-  // 1) 上部 15連シフトLEDバー (P1〜P3のみ・変化時または点滅時のみ転送)
-  if (currentPage != 3) {
-    int ledStartRpm = (shiftLimitRpm <= 3500) ? 1000 : 3000;
-    float ratio = clampf((float)(telem.rpm - ledStartRpm) / (float)max(1000, shiftLimitRpm - ledStartRpm), 0.0f, 1.0f);
-    int activeLeds = (int)(ratio * 15.0f);
-    bool blinkOn = ((millis() / 85) % 2) == 0;
-    int stateKey = isRevLimit ? (blinkOn ? 100 : 101) : activeLeds;
-    if (stateKey != lastDrawnLedCnt) {
-      lastDrawnLedCnt = stateKey;
-      sprLedBar.fillSprite(COL_CARD_DARK);
-      sprLedBar.drawFastHLine(0, 41, 1280, COL_SLATE_700);
-      const int gap = 6, padX = 6;
-      const int ledW = (1280 - padX * 2 - gap * 14) / 15;
-      for (int i = 0; i < 15; i++) {
-        int lx = padX + i * (ledW + gap);
-        uint16_t col = COL_LED_OFF;
-        if (isRevLimit) col = blinkOn ? COL_RED_BRIGHT : 0x5002;
-        else if (i < activeLeds) col = (i < 5) ? COL_GREEN : (i < 10) ? COL_YELLOW : COL_RED;
-        sprLedBar.fillRoundRect(lx, 5, ledW, 32, 4, col);
-        if (col != COL_LED_OFF) sprLedBar.drawFastHLine(lx + 3, 7, ledW - 6, COL_WHITE);
-      }
-      sprLedBar.pushSprite(0, 0);
-      pollTouch();
-    }
-  }
-
-  // 2) 各ページの動的ウィジェットのみを最小領域で差分更新（全ページ高FPS化）
-  if (currentPage == 0) {
-    int spdInt = (int)(telem.speedKmh + 0.5f);
-    int rpmDisp = (telem.rpm / 20) * 20;
-    if (rpmDisp != lastP1Rpm) {
-      lastP1Rpm = rpmDisp;
-      sprWidget.setClipRect(0, 0, 140, 36);
-      sprWidget.fillRect(0, 0, 140, 36, COL_CARD_TOP);
-      snprintf(buf, sizeof(buf), "%d", telem.rpm);
-      drawItalicText(sprWidget, buf, 136, 18, 30.0f, COL_CYAN, MR_DATUM);
-      blitWidget(222 + 413 - 152, topY + 16, 140, 36);
-    }
-    if (spdInt != lastP1Speed) {
-      lastP1Speed = spdInt;
-      sprWidget.setClipRect(0, 0, 300, 122);
-      sprWidget.fillRect(0, 0, 300, 122, COL_CARD_TOP);
-      snprintf(buf, sizeof(buf), "%d", spdInt);
-      drawItalicText(sprWidget, buf, 150, 61, 126.0f, COL_WHITE, MC_DATUM);
-      blitWidget(222 + 56, topY + 65, 300, 122);
-    }
-
-    int lap10 = (int)(telem.lapTimeSec * 10.0f);
-    if (lap10 != lastP1Lap10) {
-      lastP1Lap10 = lap10;
-      sprWidget.setClipRect(0, 0, 336, 86);
-      sprWidget.fillRect(0, 0, 336, 86, COL_CARD_TOP);
-      formatLapTime(buf, sizeof(buf), telem.lapTimeSec);
-      drawItalicText(sprWidget, buf, 168, 43, 72.0f, COL_WHITE, MC_DATUM);
-      blitWidget(22, topY + 210 + 89, 336, 86);
-    }
-
-    int delta100 = (int)(telem.deltaSec * 100.0f);
-    bool fast = (telem.deltaSec <= 0.0f);
-    bool signChanged = (lastP1DeltaFast != (int)fast);
-    if (signChanged || abs(delta100 - lastP1Delta100) >= 2) {
-      lastP1Delta100 = delta100;
-      lastP1DeltaFast = (int)fast;
-      if (signChanged) {
-        sprWidget.setClipRect(0, 0, 255, 262);
-        sprWidget.fillRoundRect(0, 0, 255, 262, 12, fast ? COL_BLUE : COL_ROSE);
-        sprWidget.drawRoundRect(0, 0, 255, 262, 12, fast ? COL_BLUE_LIGHT : COL_ROSE_LIGHT);
-        sprWidget.drawFastHLine(12, 2, 231, COL_WHITE);
-        drawItalicText(sprWidget, "BEST D", 14, 22, 18.0f, COL_WHITE, ML_DATUM);
-        sprWidget.fillRoundRect(255 - 98, 10, 88, 24, 4, fast ? COL_BLUE_DARK : 0xA007);
-        drawItalicText(sprWidget, "REF: BEST", 255 - 54, 22, 15.0f, COL_WHITE, MC_DATUM);
-        formatDelta(buf, sizeof(buf), telem.deltaSec);
-        drawItalicText(sprWidget, buf, 127, 134, 66.0f, COL_WHITE, MC_DATUM);
-        drawItalicText(sprWidget, fast ? "FASTER TIME" : "SLOWER TIME", 127, 262 - 18, 17.0f, COL_WHITE, MC_DATUM);
-        blitWidget(380, topY + 210, 255, 262);
-      } else {
-        sprWidget.setClipRect(0, 0, 230, 82);
-        sprWidget.fillRect(0, 0, 230, 82, fast ? COL_BLUE : COL_ROSE);
-        formatDelta(buf, sizeof(buf), telem.deltaSec);
-        drawItalicText(sprWidget, buf, 115, 41, 66.0f, COL_WHITE, MC_DATUM);
-        blitWidget(380 + 12, topY + 210 + 93, 230, 82);
-      }
-    }
-
-    // 1秒に1回だけセッションタイマー＆時計の2カードだけを小さく更新
-    if (telem.clockSec != lastDrawnSec) {
-      lastDrawnSec = telem.clockSec;
-      sprWidget.setClipRect(0, 0, 175, 58);
-      sprWidget.fillRect(0, 0, 175, 58, COL_CARD_TOP);
-      snprintf(buf, sizeof(buf), "%02d:%02d", telem.sessionSec / 60, telem.sessionSec % 60);
-      drawItalicText(sprWidget, buf, 87, 29, 48.0f, COL_AMBER_LIGHT, MC_DATUM);
-      blitWidget(221 + 13, topY + 482 + 45, 175, 58);
-
-      sprWidget.setClipRect(0, 0, 110, 32);
-      sprWidget.fillRect(0, 0, 110, 32, COL_CARD_TOP);
-      snprintf(buf, sizeof(buf), "%02d:%02d", telem.clockHour, telem.clockMin);
-      drawItalicText(sprWidget, buf, 106, 16, 26.0f, COL_WHITE, MR_DATUM);
-      blitWidget(432 + 85, topY + 482 + 8, 110, 32);
-    }
-
-    sprWidget.clearClipRect();
-  } else if (currentPage == 1) {
-    // P2: G-BALL本体 (428x428)
-    sprWidget.setClipRect(0, 0, 428, 428);
-    sprWidget.fillRect(0, 0, 428, 428, COL_CARD_TOP);
-    drawGBallWidget(sprWidget, 214, 214, 208);
-    blitWidget(645 + 312 - 214, topY + 10 + 298 - 214, 428, 428);
-
-    // P2: 下部 LAT/LONG G 数値のみ
-    sprWidget.setClipRect(0, 0, 380, 36);
-    sprWidget.fillRect(0, 0, 380, 36, COL_CARD_DARK);
-    float lat = telem.latG - gZeroLat, lon = telem.lonG - gZeroLon;
-    snprintf(buf, sizeof(buf), "%s %.2f G / %s %.2f G",
-             (lat >= 0 ? "R" : "L"), fabsf(lat), (lon >= 0 ? "ACC" : "BRK"), fabsf(lon));
-    drawItalicText(sprWidget, buf, 376, 18, 24.0f, COL_CYAN, MR_DATUM);
-    blitWidget(645 + 625 - 410, topY + 10 + 614 - 56, 380, 36);
-
-    // P2: 左上 SPEED 数値のみ
-    int spdInt = (int)(telem.speedKmh + 0.5f);
-    if (spdInt != lastP1Speed) {
-      lastP1Speed = spdInt;
-      sprWidget.setClipRect(0, 0, 360, 74);
-      sprWidget.fillRect(0, 0, 360, 74, 0x10A4);
-      snprintf(buf, sizeof(buf), "%d km/h", spdInt);
-      drawItalicText(sprWidget, buf, 354, 37, 56.0f, COL_WHITE, MR_DATUM);
-      blitWidget(26 + 593 - 376, topY + 70 + 24, 360, 74);
-    }
-
-    sprWidget.clearClipRect();
-  } else if (currentPage == 2) {
-    // P3: SPEED & GEAR（変化時のみ最小領域更新）
-    int spdInt = (int)(telem.speedKmh + 0.5f);
-    if (spdInt != lastP3Speed) {
-      lastP3Speed = spdInt;
-      sprWidget.setClipRect(0, 0, 170, 76);
-      sprWidget.fillRect(0, 0, 170, 76, 0x0910);
-      snprintf(buf, sizeof(buf), "%d", spdInt);
-      drawItalicText(sprWidget, buf, 4, 38, 72.0f, COL_WHITE, ML_DATUM);
-      blitWidget(433 + 18, topY + 18, 170, 76);
-    }
-    if (telem.gear != lastP3Gear) {
-      lastP3Gear = telem.gear;
-      sprWidget.setClipRect(0, 0, 68, 56);
-      sprWidget.fillRect(0, 0, 68, 56, 0x0910);
-      snprintf(buf, sizeof(buf), "%d", telem.gear);
-      drawItalicText(sprWidget, buf, 62, 28, 50.0f, COL_AMBER, MR_DATUM);
-      blitWidget(433 + 520 - 94, topY + 40, 68, 56);
-    }
-
-    // P3: 内側G-BALL(316x316)転送（四隅がステアリングリングを削らないようリングの弧も同時描画！）
-    int scx = 10 + 259, scy = topY + 112 + 272, sR = 196;
-    sprWidget.setClipRect(0, 0, 316, 316);
-    sprWidget.fillRect(0, 0, 316, 316, COL_CARD_TOP);
-    sprWidget.fillArc(158, 158, sR, sR - 9, 0, 360, 0x6B8E); // 四隅にかかるリングの縁を保護
-    drawGBallWidget(sprWidget, 158, 158, 152);
-    blitWidget(scx - 158, scy - 158, 316, 316);
-
-    // P3: ステアリング外周赤マーカー（G-BALL転送後に描くことで角付近でも絶対に欠けない）
-    if (fabsf(telem.steerDeg - lastP3SteerDeg) >= 1.0f || lastP3SteerDeg < -900.0f) {
-      M5.Display.startWrite();
-      if (lastP3SteerDeg > -900.0f) {
-        float oldRad = (-90.0f + lastP3SteerDeg) * DEG_TO_RAD;
-        int ox = scx + (int)(cosf(oldRad) * (sR - 4));
-        int oy = scy + (int)(sinf(oldRad) * (sR - 4));
-        // 滲みも含めて余裕を持って完全消去
-        M5.Display.fillCircle(ox, oy, 15, COL_CARD_TOP);
-        // 0度跨ぎでも確実にリングを復元できるよう角度を正規化
-        float oldDeg = fmodf(-90.0f + lastP3SteerDeg, 360.0f);
-        if (oldDeg < 0.0f) oldDeg += 360.0f;
-        float a0 = oldDeg - 14.0f;
-        float a1 = oldDeg + 14.0f;
-        if (a0 < 0.0f) {
-          M5.Display.fillArc(scx, scy, sR, sR - 9, a0 + 360.0f, 360.0f, 0x6B8E);
-          M5.Display.fillArc(scx, scy, sR, sR - 9, 0.0f, a1, 0x6B8E);
-        } else if (a1 > 360.0f) {
-          M5.Display.fillArc(scx, scy, sR, sR - 9, a0, 360.0f, 0x6B8E);
-          M5.Display.fillArc(scx, scy, sR, sR - 9, 0.0f, a1 - 360.0f, 0x6B8E);
-        } else {
-          M5.Display.fillArc(scx, scy, sR, sR - 9, a0, a1, 0x6B8E);
-        }
-      }
-      float aRad = (-90.0f + telem.steerDeg) * DEG_TO_RAD;
-      int mx = scx + (int)(cosf(aRad) * (sR - 4));
-      int my = scy + (int)(sinf(aRad) * (sR - 4));
-      M5.Display.fillSmoothCircle(mx, my, 12, COL_WHITE);
-      M5.Display.fillSmoothCircle(mx, my, 10, COL_ROSE);
-      M5.Display.endWrite();
-      lastP3SteerDeg = telem.steerDeg;
-      pollTouch();
-    }
-
-    // P3: BRAKE & THROTTLE — バーは前回高さとの差分バンドだけM5.Displayへ直接塗る（爆速1ms！）
-    int colW = 351, bh = 492, barTop = 64, barH = bh - 144, barW = colW - 20;
-    int bx0 = 548, tx0 = 548 + colW + 10, by0 = topY + 122;
-    int bFill = (int)(clampf(telem.brakePct / 100.0f, 0.0f, 1.0f) * barH);
-    int pkY   = max(0, min(barH - 8, barH - (int)(clampf(telem.brakePeakPct / 100.0f, 0.0f, 1.0f) * barH) - 4));
-    int tFill = (int)(clampf(telem.throttlePct / 100.0f, 0.0f, 1.0f) * barH);
-
-    M5.Display.startWrite();
-    // BRAKE バー差分描画
-    if (lastP3BrakeFill < 0) {
-      M5.Display.fillRect(bx0 + 10, by0 + barTop, barW, barH, 0x10A4);
-      if (bFill > 0) M5.Display.fillRect(bx0 + 12, by0 + barTop + barH - bFill, barW - 4, bFill, COL_ROSE);
-    } else if (bFill != lastP3BrakeFill) {
-      if (bFill > lastP3BrakeFill) {
-        int dh = bFill - lastP3BrakeFill;
-        M5.Display.fillRect(bx0 + 12, by0 + barTop + barH - bFill, barW - 4, dh, COL_ROSE);
-      } else {
-        int dh = lastP3BrakeFill - bFill;
-        M5.Display.fillRect(bx0 + 12, by0 + barTop + barH - lastP3BrakeFill, barW - 4, dh, 0x10A4);
-      }
-    }
-    if (lastP3BrakePeak >= 0 && lastP3BrakePeak != pkY) {
-      // 旧ピークバー消去（バー内部か背景色で塗り戻し）
-      int fillTop = barH - bFill;
-      uint16_t restCol = (lastP3BrakePeak >= fillTop) ? COL_ROSE : 0x10A4;
-      M5.Display.fillRect(bx0 + 10, by0 + barTop + lastP3BrakePeak, barW, 8, restCol);
-    }
-    M5.Display.fillRect(bx0 + 10, by0 + barTop + pkY, barW, 8, COL_AMBER);
-    lastP3BrakeFill = bFill;
-    lastP3BrakePeak = pkY;
-
-    // THROTTLE バー差分描画
-    if (lastP3ThrFill < 0) {
-      M5.Display.fillRect(tx0 + 10, by0 + barTop, barW, barH, 0x10A4);
-      if (tFill > 0) M5.Display.fillRect(tx0 + 12, by0 + barTop + barH - tFill, barW - 4, tFill, COL_GREEN);
-    } else if (tFill != lastP3ThrFill) {
-      if (tFill > lastP3ThrFill) {
-        int dh = tFill - lastP3ThrFill;
-        M5.Display.fillRect(tx0 + 12, by0 + barTop + barH - tFill, barW - 4, dh, COL_GREEN);
-      } else {
-        int dh = lastP3ThrFill - tFill;
-        M5.Display.fillRect(tx0 + 12, by0 + barTop + barH - lastP3ThrFill, barW - 4, dh, 0x10A4);
-      }
-    }
-    lastP3ThrFill = tFill;
-    M5.Display.endWrite();
-    pollTouch();
-
-    int bPctInt = (int)(telem.brakePct + 0.5f);
-    if (bPctInt != lastP3BrakePct) {
-      lastP3BrakePct = bPctInt;
-      sprWidget.setClipRect(0, 0, 170, 36);
-      sprWidget.fillRect(0, 0, 170, 36, COL_BLACK);
-      snprintf(buf, sizeof(buf), "%.1f MPa", telem.brakeMpa);
-      drawItalicText(sprWidget, buf, 166, 18, 24.0f, COL_AMBER, MR_DATUM);
-      blitWidget(bx0 + colW - 186, by0 + 14, 170, 36);
-
-      sprWidget.setClipRect(0, 0, 210, 68);
-      sprWidget.fillRect(0, 0, 210, 68, COL_CARD_DARK);
-      snprintf(buf, sizeof(buf), "%d%%", bPctInt);
-      drawItalicText(sprWidget, buf, 105, 34, 62.0f, COL_ROSE_LIGHT, MC_DATUM);
-      blitWidget(bx0 + (colW - 210) / 2, by0 + bh - 74, 210, 68);
-    }
-
-    int tPctInt = (int)(telem.throttlePct + 0.5f);
-    if (tPctInt != lastP3ThrPct) {
-      lastP3ThrPct = tPctInt;
-      sprWidget.setClipRect(0, 0, 210, 68);
-      sprWidget.fillRect(0, 0, 210, 68, COL_CARD_DARK);
-      snprintf(buf, sizeof(buf), "%d%%", tPctInt);
-      drawItalicText(sprWidget, buf, 105, 34, 62.0f, COL_EMERALD, MC_DATUM);
-      blitWidget(tx0 + (colW - 210) / 2, by0 + bh - 74, 210, 68);
-    }
-
-    sprWidget.clearClipRect();
-  } else if (currentPage == 3) {
-    // P4: 620x620全体転送を廃止！針の外接矩形復元＋中央車速/ギアのみ最小更新で超高速化！
-    const int tcx = 926, tcy = 360;
-    int rpmStep = telem.rpm / 15;
-    if (rpmStep != lastP4RpmStep) {
-      lastP4RpmStep = rpmStep;
-      float rpmK = clampf(telem.rpm / 1000.0f, 0.0f, 10.0f);
-      float newDeg = rpmToLfaDeg(rpmK);
-      M5.Display.startWrite();
-      // 旧針の最小外接矩形だけ静的文字盤キャッシュ(sprTachoBg)から完璧に復元
-      if (lastP4NeedleDeg > -900.0f) {
-        float oRad = lastP4NeedleDeg * DEG_TO_RAD;
-        int ox1 = tcx + (int)(cosf(oRad) * 177);
-        int oy1 = tcy + (int)(sinf(oRad) * 177);
-        int ox2 = tcx + (int)(cosf(oRad) * 257);
-        int oy2 = tcy + (int)(sinf(oRad) * 257);
-        int rx0 = min(ox1, ox2) - 10;
-        int ry0 = min(oy1, oy2) - 10;
-        int rw  = abs(ox2 - ox1) + 20;
-        int rh  = abs(oy2 - oy1) + 20;
-        M5.Display.setClipRect(rx0, ry0, rw, rh);
-        sprTachoBg.pushSprite(tcx - 310, tcy - 310);
-        M5.Display.clearClipRect();
-      }
-      // 新しい針を直接描画（中央黒コアの外側 178..255 に描くので数字と絶対に干渉しない）
-      float nRad = newDeg * DEG_TO_RAD;
-      uint16_t nCol = isRevLimit ? COL_RED_BRIGHT : COL_BLUE;
-      M5.Display.drawWideLine(tcx + (int)(cosf(nRad) * 178), tcy + (int)(sinf(nRad) * 178),
-                              tcx + (int)(cosf(nRad) * 255), tcy + (int)(sinf(nRad) * 255), 8, nCol);
-      M5.Display.endWrite();
-      lastP4NeedleDeg = newDeg;
-      pollTouch();
-    }
-
-    int spdInt = (int)(telem.speedKmh + 0.5f);
-    if (spdInt != lastP4Speed) {
-      lastP4Speed = spdInt;
-      sprWidget.setClipRect(0, 0, 230, 108);
-      sprWidget.fillRect(0, 0, 230, 108, COL_BLACK);
-      snprintf(buf, sizeof(buf), "%d", spdInt);
-      drawItalicText(sprWidget, buf, 115, 54, 108.0f, COL_WHITE, MC_DATUM);
-      blitWidget(tcx - 115, tcy - 78 - 54, 230, 108);
-    }
-
-    if (telem.gear != lastP4Gear) {
-      lastP4Gear = telem.gear;
-      sprWidget.setClipRect(0, 0, 88, 84);
-      sprWidget.fillRect(0, 0, 88, 84, COL_BLACK);
-      char gStr[4];
-      if (telem.gear <= 0) snprintf(gStr, sizeof(gStr), "N");
-      else snprintf(gStr, sizeof(gStr), "%d", telem.gear);
-      drawItalicText(sprWidget, gStr, 44, 42, 82.0f, COL_WHITE, MC_DATUM);
-      blitWidget(tcx - 36 - 44, tcy + 46 - 42, 88, 84);
-    }
-
-    sprWidget.clearClipRect();
-  }
-
-  // 3) レブリミット全画面外周・極太フラッシュ（点灯時は18px赤＋白枠、消灯時はキャッシュから綺麗に復元）
-  bool revFlashNow = isRevLimit && (((millis() / 85) % 2) == 0);
-  if (revFlashNow != prevRevFlash) {
-    prevRevFlash = revFlashNow;
-    const int fw = 18;
-    M5.Display.startWrite();
-    if (revFlashNow) {
-      // 外周18pxを鮮やかな赤でフラッシュ＋内縁に白ハイライト
-      M5.Display.fillRect(0, 0, 1280, fw, COL_RED_BRIGHT);
-      M5.Display.fillRect(0, 720 - fw, 1280, fw, COL_RED_BRIGHT);
-      M5.Display.fillRect(0, fw, fw, 720 - fw * 2, COL_RED_BRIGHT);
-      M5.Display.fillRect(1280 - fw, fw, fw, 720 - fw * 2, COL_RED_BRIGHT);
-      M5.Display.drawRect(fw - 3, fw - 3, 1280 - (fw - 3) * 2, 720 - (fw - 3) * 2, COL_WHITE);
-      M5.Display.drawRect(fw - 2, fw - 2, 1280 - (fw - 2) * 2, 720 - (fw - 2) * 2, COL_WHITE);
-      // P4時は中央タコメーターLCDリングも赤フラッシュ
-      if (currentPage == 3) {
-        M5.Display.drawCircle(926, 360, 176, COL_RED_BRIGHT);
-        M5.Display.drawCircle(926, 360, 175, COL_RED_BRIGHT);
-        M5.Display.drawCircle(926, 360, 174, COL_WHITE);
-      }
-    } else {
-      // 消灯時は事前キャッシュから四辺18pxを綺麗に復元（カード端の欠けなし）
-      M5.Display.setClipRect(0, 0, 1280, fw);
-      sprPageCache[currentPage].pushSprite(0, 0);
-      M5.Display.setClipRect(0, 720 - fw, 1280, fw);
-      sprPageCache[currentPage].pushSprite(0, 0);
-      M5.Display.setClipRect(0, fw, fw, 720 - fw * 2);
-      sprPageCache[currentPage].pushSprite(0, 0);
-      M5.Display.setClipRect(1280 - fw, fw, fw, 720 - fw * 2);
-      sprPageCache[currentPage].pushSprite(0, 0);
-      M5.Display.clearClipRect();
-      if (currentPage == 3) {
-        M5.Display.drawCircle(926, 360, 176, 0x296A);
-        M5.Display.drawCircle(926, 360, 175, 0x18E5);
-        M5.Display.drawCircle(926, 360, 174, COL_BLACK);
-      }
-      lastDrawnLedCnt = -99; // 上端LEDバーを即再同期
-    }
-    M5.Display.endWrite();
+static void restoreRevBorderAndBannerOff(bool syncOuterWidgets) {
+  renderPageToCanvas(sprPageCache[currentPage], currentPage, false, false);
+  pageCacheDirty[currentPage] = false;
+
+  int lit = calcLedLitCount(telem.rpm);
+  drawShiftLedBar(sprLedBar, 0, lit, false);
+  pushSubCanvas(sprLedBar, 0, 0, SCR_W, 40, 0, 0);
+  lastLedLitCount = lit;
+
+  const int T = REV_BORDER_T;
+  M5Canvas& src = sprPageCache[currentPage];
+  pushSubCanvas(src, 0,            90,           SCR_W,        T,                 0,            90);
+  pushSubCanvas(src, 0,            SCR_H - T,    SCR_W,        T,                 0,            SCR_H - T);
+  pushSubCanvas(src, 0,            90 + T,       T,            SCR_H - 90 - 2*T,  0,            90 + T);
+  pushSubCanvas(src, SCR_W - T,    90 + T,       T,            SCR_H - 90 - 2*T,  SCR_W - T,    90 + T);
+  pushSubCanvas(src, REV_BANNER_X, REV_BANNER_Y, REV_BANNER_W, REV_BANNER_H,
+                REV_BANNER_X, REV_BANNER_Y);
+
+  resetBodyWidgetCachesOnly();
+  if (syncOuterWidgets) {
+    renderPartialWidgets(false, millis());
   }
 }
 
 static void renderFullFrame() {
-  bool isRevLimit = (telem.rpm >= shiftLimitRpm);
-  int  pageTopY   = (currentPage == 3) ? 0 : 86;
-  p4MenuVis       = p4MenuOpen ? 1.0f : 0.0f;
-
-  // 1) 中身入りのまま分解＆収束し、着地した瞬間にそのまま完了するトランジション
-  if (isTransitioning) {
-    uint32_t now = millis();
-
-    if (transPhase == 0) {
-      // フェーズ0：現ページのパーツを中身ごと中央から四方八方へ広げる
-      uint16_t bgLeave = (transFromPage == 3) ? COL_BLACK : COL_BG;
-      if ((now - transPhaseStartMs) < TRANS_LEAVE_MS) {
-        drawTransitionAnimatedFrame(transFromPage, bgLeave, false);
-        transLeaveFrames++;
-        transFrameCnt++;
-        return;
-      }
-      // 退場完了 → P4→P1-P3時は上部ヘッダーをここで1回描画
-      if (transFromPage == 3 && transToPage != 3) {
-        M5.Display.startWrite();
-        M5.Display.setClipRect(0, 0, 1280, 86);
-        sprPageCache[transToPage].pushSprite(0, 0);
-        M5.Display.clearClipRect();
-        M5.Display.endWrite();
-      }
-      // フェーズ1のタイマーをここで独立リセット（退場時間が長引いても入場アニメを削らない）
-      transPhase = 1;
-      transPhaseStartMs = millis();
-      return;
-    }
-
-    if (transPhase == 1) {
-      // フェーズ1：次ページのパーツを中身ごと四方八方から中央へ戻す
-      uint16_t bgEnter = (transToPage == 3) ? COL_BLACK : COL_BG;
-      if ((now - transPhaseStartMs) < TRANS_ENTER_MS) {
-        drawTransitionAnimatedFrame(transToPage, bgEnter, false);
-        transEnterFrames++;
-        transFrameCnt++;
-        return;
-      }
-      // 最終着地フレーム（dx=0, dy=0）を中身ごとピタッと描いてそのまま完了！（終了後の全画面上書きなし！）
-      drawTransitionAnimatedFrame(transToPage, bgEnter, true);
-      transEnterFrames++;
-      transFrameCnt++;
-      isTransitioning = false;
-      resetPartialCaches();
-      uint32_t totMs = millis() - transStartMs;
-      Serial.printf("[TRANS] done: frames=%d (leave=%d enter=%d) elapsed=%ums avg=%ums/f\n",
-                    transFrameCnt, transLeaveFrames, transEnterFrames,
-                    (unsigned)totMs, (unsigned)(totMs / max(1, transFrameCnt)));
-      return;
-    }
-  }
-
-  // 2) 通常走行時は爆速部分更新パスを使用
-  if (!staticDirty) {
-    renderPartialWidgets(isRevLimit, pageTopY);
-    return;
-  }
-
-  // 3) 静的再描画（起動初回やコース切替・設定変更時のみキャッシュ更新してタイル高速転送）
-  ensurePageCache(currentPage, isRevLimit);
-  staticDirty = false;
+  bool isRev = (telem.rpm >= shiftLimitRpm);
+  renderPageToCanvas(sprPageCache[currentPage], currentPage, isRev, false);
+  pageCacheDirty[currentPage] = false;
+  pushFullFrameFast(sprPageCache[currentPage]);
   resetPartialCaches();
-  pushFrameTiled(sprPageCache[currentPage], 0);
 }
 
-// --- デモ走行シミュレーション（キビキビ動くサーキット加速・シフト・フルブレーキ再現） ---
-static void updateDemoSim(float dt) {
-  static float simTime = 0.0f;
-  static float secAcc  = 0.0f;
-  simTime += dt;
-  secAcc  += dt;
+static void updateHeaderBtnImmediate(bool updRev, bool updBrt, bool updMode) {
+  char buf[28];
+  if (updRev) {
+    sprWidget.fillRect(0, 0, HDR_SHF_W, HDR_H, COL_BG);
+    sprWidget.fillRoundRect(0, 0, HDR_SHF_W, HDR_H, 8, COL_CARD_TOP);
+    sprWidget.drawRoundRect(0, 0, HDR_SHF_W, HDR_H, 8, COL_BORDER);
+    snprintf(buf, sizeof(buf), "SHIFT:%d", shiftLimitRpm);
+    drawFittedItalicText(sprWidget, buf, HDR_SHF_W / 2, HDR_H / 2 + 1, 14.0f, HDR_SHF_W - 16, COL_CYAN, DATUM_MC);
+    blitWidgetNoTx(HDR_SHF_X, HDR_Y, HDR_SHF_W, HDR_H);
+    if (currentPage == 3 && !revFlashOn) {
+      drawRoadWhiteTachoBar(sprFrame, 24, 120, SCR_W - 48, 88, telem.rpm, false);
+      pushSubCanvas(sprFrame, 24, 120, SCR_W - 48, 88, 24, 120);
+      lastRoadTachoRpm = telem.rpm;
+    }
+  }
+  if (updBrt) {
+    sprWidget.fillRect(0, 0, HDR_BRT_W, HDR_H, COL_BG);
+    sprWidget.fillRoundRect(0, 0, HDR_BRT_W, HDR_H, 8, COL_CARD_TOP);
+    sprWidget.drawRoundRect(0, 0, HDR_BRT_W, HDR_H, 8, COL_BORDER);
+    snprintf(buf, sizeof(buf), "BRT %s", BRT_LABEL[brtIdx]);
+    drawFittedItalicText(sprWidget, buf, HDR_BRT_W / 2, HDR_H / 2 + 1, 14.0f, HDR_BRT_W - 14, COL_YELLOW, DATUM_MC);
+    blitWidgetNoTx(HDR_BRT_X, HDR_Y, HDR_BRT_W, HDR_H);
+  }
+  if (updMode) {
+    uint16_t mBg = demoMode ? rgb565(18, 42, 78) : (telem.canAlive ? rgb565(12, 64, 34) : rgb565(64, 18, 22));
+    uint16_t mBd = demoMode ? COL_BLUE : (telem.canAlive ? COL_GREEN : COL_RED);
+    sprWidget.fillRect(0, 0, HDR_MOD_W, HDR_H, COL_BG);
+    sprWidget.fillRoundRect(0, 0, HDR_MOD_W, HDR_H, 8, mBg);
+    sprWidget.drawRoundRect(0, 0, HDR_MOD_W, HDR_H, 8, mBd);
+    formatModeButtonLabel(buf, sizeof(buf));
+    drawFittedItalicText(sprWidget, buf,
+                         HDR_MOD_W / 2, HDR_H / 2 + 1, 14.0f, HDR_MOD_W - 16, COL_WHITE, DATUM_MC);
+    blitWidgetNoTx(HDR_MOD_X, HDR_Y, HDR_MOD_W, HDR_H);
+    lastShownCanHz = (can420Hz > 0) ? can420Hz : canTotalHz;
+  }
+}
 
-  if (secAcc >= 1.0f) {
-    secAcc -= 1.0f;
-    telem.clockSec++;
-    if (telem.clockSec >= 60) { telem.clockSec = 0; telem.clockMin++; }
-    if (telem.clockMin >= 60) { telem.clockMin = 0; telem.clockHour = (telem.clockHour + 1) % 24; }
-    if (telem.sessionSec > 0) telem.sessionSec--;
+static void updateLampImmediate() {
+  int st = getEffectiveLampState();
+  lastLampState = st;
+  sprWidget.fillRect(0, 0, HDR_LMP_W, HDR_H, COL_BG);
+  drawStatusLampPill(sprWidget, 0, 0, HDR_LMP_W, HDR_H, st);
+  blitWidgetNoTx(HDR_LMP_X, HDR_Y, HDR_LMP_W, HDR_H);
+}
+
+static void updateSessionTimerCardImmediate() {
+  if (currentPage != 0 && currentPage != 1) return;
+  bool isPlus = (currentPage == 1);
+  int topY, r1Y, r1H, r2Y, r2H, r3Y, r3H;
+  getP12RowMetrics(isPlus, topY, r1Y, r1H, r2Y, r2H, r3Y, r3H);
+
+  sprWidget.fillRect(0, 0, 194, r3H, COL_BG);
+  drawSessionTimerCardContent(sprWidget, 0, 0, 194, r3H, false);
+  blitWidgetNoTx(212, r3Y, 194, r3H);
+  lastSessionSec   = getSessionDisplaySec();
+  lastSessionState = getSessionTimerStateCode();
+}
+
+static void renderPartialWidgets(bool revFlash, uint32_t nowMs) {
+  char buf[32];
+
+  // 全ページ共通：上部シフトLEDバー＋4段階ランプ更新
+  int lit = calcLedLitCount(telem.rpm);
+  if (lit != lastLedLitCount) {
+    drawShiftLedBar(sprLedBar, 0, lit, revFlash);
+    pushSubCanvas(sprLedBar, 0, 0, SCR_W, 40, 0, 0);
+    lastLedLitCount = lit;
   }
 
-  // 10秒周期で「2→3→4→5速フル加速 → フルブレーキング＆シフトダウン → コーナー立ち上がり」を再現
-  float cyc = fmodf(simTime, 10.0f);
-  float targetRpm = 3500.0f;
-  float targetSpd = 75.0f;
-  float targetThr = 0.0f;
-  float targetBrk = 0.0f;
-  float targetLat = 0.0f;
-  float targetLon = 0.0f;
-
-  if (cyc < 1.8f) {
-    // 2速 全開加速 (0.0 - 1.8s)
-    float u = cyc / 1.8f;
-    telem.gear = 2;
-    targetRpm = 4200.0f + u * 3400.0f;
-    targetSpd = 68.0f + u * 44.0f;
-    targetThr = 96.0f;
-    targetBrk = 0.0f;
-    targetLat = (1.0f - u) * 0.85f;
-    targetLon = 0.55f;
-  } else if (cyc < 3.8f) {
-    // 3速 全開加速 (1.8 - 3.8s)
-    float u = (cyc - 1.8f) / 2.0f;
-    telem.gear = 3;
-    targetRpm = 5100.0f + u * 2550.0f;
-    targetSpd = 112.0f + u * 42.0f;
-    targetThr = (u < 0.08f) ? 15.0f : 100.0f; // シフト一瞬オフ
-    targetBrk = 0.0f;
-    targetLat = sinf(u * 3.14f) * -0.25f;
-    targetLon = 0.48f;
-  } else if (cyc < 6.0f) {
-    // 4速 ストレート全開〜レブ付近 (3.8 - 6.0s)
-    float u = (cyc - 3.8f) / 2.2f;
-    telem.gear = 4;
-    targetRpm = 5400.0f + u * 2300.0f;
-    targetSpd = 154.0f + u * 38.0f;
-    targetThr = (u < 0.07f) ? 10.0f : 100.0f;
-    targetBrk = 0.0f;
-    targetLat = 0.05f;
-    targetLon = 0.36f;
-  } else if (cyc < 7.8f) {
-    // ハードブレーキング & ブリッピングシフトダウン (6.0 - 7.8s)
-    float u = (cyc - 6.0f) / 1.8f;
-    targetThr = (u > 0.38f && u < 0.48f) ? 45.0f : (u > 0.72f && u < 0.82f) ? 40.0f : 0.0f;
-    targetBrk = (u < 0.15f) ? (u / 0.15f) * 98.0f : max(15.0f, 98.0f - (u - 0.15f) * 85.0f);
-    targetSpd = 192.0f - u * 116.0f;
-    if (u < 0.42f)      { telem.gear = 4; targetRpm = 7500.0f - u * 4500.0f; }
-    else if (u < 0.76f) { telem.gear = 3; targetRpm = 6800.0f - (u - 0.42f) * 5200.0f; }
-    else                { telem.gear = 2; targetRpm = 6200.0f - (u - 0.76f) * 4200.0f; }
-    targetLat = -u * 0.95f;
-    targetLon = -(targetBrk / 100.0f) * 1.25f;
-  } else {
-    // コーナリング〜立ち上がり (7.8 - 10.0s)
-    float u = (cyc - 7.8f) / 2.2f;
-    telem.gear = 2;
-    targetBrk = (u < 0.35f) ? (1.0f - u / 0.35f) * 25.0f : 0.0f;
-    targetThr = (u > 0.30f) ? clampf((u - 0.30f) * 140.0f, 0.0f, 92.0f) : 0.0f;
-    targetSpd = 76.0f - sinf(u * 3.14f) * 12.0f + u * 6.0f;
-    targetRpm = 4000.0f + (targetThr / 100.0f) * 1200.0f;
-    targetLat = -1.25f * sinf(u * 3.14159f) + u * 0.85f;
-    targetLon = (targetThr > 0.0f) ? (targetThr / 100.0f) * 0.45f : -0.35f;
+  int effLamp = getEffectiveLampState();
+  if (effLamp != lastLampState) {
+    updateLampImmediate();
   }
 
-  telem.rpm         = (int)lerpf((float)telem.rpm, targetRpm, min(1.0f, dt * 16.0f));
-  telem.speedKmh    = lerpf(telem.speedKmh, targetSpd, min(1.0f, dt * 12.0f));
-  telem.throttlePct = lerpf(telem.throttlePct, targetThr, min(1.0f, dt * 18.0f));
-  telem.brakePct    = lerpf(telem.brakePct, targetBrk, min(1.0f, dt * 20.0f));
-  telem.brakeMpa    = (telem.brakePct / 100.0f) * 11.5f;
+  // P1 / P2 部分更新
+  if (currentPage == 0 || currentPage == 1) {
+    bool isPlus = (currentPage == 1);
+    int topY, r1Y, r1H, r2Y, r2H, r3Y, r3H;
+    getP12RowMetrics(isPlus, topY, r1Y, r1H, r2Y, r2H, r3Y, r3H);
 
-  if (telem.brakePct > telem.brakePeakPct) telem.brakePeakPct = telem.brakePct;
-  else telem.brakePeakPct = max(telem.brakePct, telem.brakePeakPct - dt * 18.0f);
+    if (isPlus && (telem.lightBits != lastLightBits || telem.warnBits != lastWarnBits)) {
+      drawP2IndicatorBar(sprIndBar, 0, telem.lightBits, telem.warnBits);
+      pushSubCanvas(sprIndBar, 0, 0, SCR_W, P2_IND_H, 0, P2_IND_Y);
+      lastLightBits = telem.lightBits;
+      lastWarnBits  = telem.warnBits;
+    }
 
-  telem.latG     = lerpf(telem.latG, targetLat, min(1.0f, dt * 12.0f));
-  telem.lonG     = lerpf(telem.lonG, targetLon, min(1.0f, dt * 14.0f));
-  telem.steerDeg = clampf(telem.latG * 58.0f, -75.0f, 75.0f);
+    int spdInt = (int)(telem.speedKmh + 0.5f);
+    if (spdInt != lastSpeedInt) {
+      int spdBoxTop = r1Y + 26;
+      int spdBoxH   = r1H - 30;
+      int subW      = 380;
+      int subH      = spdBoxH;
+      int subX      = 397 - subW / 2;
+      int subY      = spdBoxTop;
+      sprWidget.fillRect(0, 0, subW, subH, COL_CARD_TOP);
+      sprWidget.setClipRect(0, 0, subW, subH);
+      snprintf(buf, sizeof(buf), "%d", spdInt);
+      drawFittedItalicText(sprWidget, buf, subW / 2, subH / 2 + 12, 80.0f, 372, COL_WHITE, DATUM_MC, 0, "888");
+      sprWidget.clearClipRect();
+      blitWidgetNoTx(subX, subY, subW, subH);
+      lastSpeedInt = spdInt;
+    }
 
-  telem.lapTimeSec += dt;
-  telem.tripKm += telem.speedKmh * (dt / 3600.0f);
-  telem.lapDistM = (telem.lapDistM + (int)(telem.speedKmh * dt * 0.277f)) % (int)CIRCUITS[circuitIdx].lengthM;
-  if (telem.lapTimeSec >= 75.50f) {
-    telem.lastLapSec = telem.lapTimeSec;
-    if (telem.lastLapSec < telem.bestLapSec) telem.bestLapSec = telem.lastLapSec;
-    telem.lapTimeSec = 0.0f;
-    telem.lapCount++;
+    if (abs(telem.rpm - lastRpmInt) >= 40) {
+      sprWidget.fillRect(0, 0, 128, 22, COL_CARD_TOP);
+      snprintf(buf, sizeof(buf), "%d", telem.rpm);
+      drawFittedItalicText(sprWidget, buf, 124, 10, 18.0f, 120, COL_GREEN, DATUM_MR);
+      blitWidgetNoTx(470, r1Y + 4, 128, 22);
+      lastRpmInt = telem.rpm;
+    }
+
+    if (telem.lapCount != lastLapCount) {
+      int lapBoxTop = r1Y + 34;
+      int lapBoxH   = r1H - 64;
+      sprWidget.fillRect(0, 0, 156, lapBoxH, COL_CARD_TOP);
+      sprWidget.setClipRect(0, 0, 156, lapBoxH);
+      snprintf(buf, sizeof(buf), "%d", telem.lapCount);
+      drawFittedItalicText(sprWidget, buf, 78, lapBoxH / 2 + 8, 68.0f, 148, COL_YELLOW, DATUM_MC);
+      sprWidget.clearClipRect();
+      blitWidgetNoTx(16, lapBoxTop, 156, lapBoxH);
+      lastLapCount = telem.lapCount;
+    }
+
+    int lapStep = (int)(telem.lapTimeSec * 12.5f);
+    if (lapStep != lastLapTimeCs) {
+      int subW = 316;
+      int subH = 80;
+      int subX = 199 - subW / 2;
+      int subY = (r2Y + r2H / 2 + 2) - subH / 2;
+      sprWidget.fillRect(0, 0, subW, subH, COL_CARD_TOP);
+      sprWidget.setClipRect(0, 0, subW, subH);
+      formatLapTimePrime(telem.lapTimeSec, buf, sizeof(buf));
+      drawFittedItalicText(sprWidget, buf, subW / 2, subH / 2, 68.0f, 310, COL_WHITE, DATUM_MC);
+      sprWidget.clearClipRect();
+      blitWidgetNoTx(subX, subY, subW, subH);
+      lastLapTimeCs = lapStep;
+    }
+
+    int dCs      = (int)(telem.deltaSec * 50.0f);
+    int isFaster = (telem.deltaSec <= 0.0f) ? 1 : 0;
+    if (dCs != lastDeltaCs || isFaster != lastDeltaFaster) {
+      uint16_t bdBg  = isFaster ? COL_OPT_BG : COL_PINK_CARD;
+      uint16_t bdFrm = isFaster ? COL_CYAN   : COL_RED_BRIGHT;
+      snprintf(buf, sizeof(buf), "%+.2f", telem.deltaSec);
+      if (isFaster != lastDeltaFaster) {
+        sprWidget.fillRect(0, 0, 212, r2H, COL_BG);
+        sprWidget.fillRoundRect(0, 0, 212, r2H, 10, bdBg);
+        sprWidget.drawRoundRect(0, 0, 212, r2H, 10, bdFrm);
+        drawFittedItalicText(sprWidget, "BEST D", 12, 20, 14.0f, 86, COL_WHITE, DATUM_ML);
+        drawFittedItalicText(sprWidget, "REF:BEST", 202, 20, 12.0f, 88, COL_SLATE_200, DATUM_MR);
+        drawFittedItalicText(sprWidget, buf, 106, r2H / 2 + 2, 44.0f, 188, COL_WHITE, DATUM_MC);
+        drawFittedItalicText(sprWidget, isFaster ? "FASTER TIME" : "SLOWER TIME", 106, r2H - 20,
+                             12.0f, 188, COL_WHITE, DATUM_MC);
+        blitWidgetNoTx(396, r2Y, 212, r2H);
+      } else {
+        int subW = 184, subH = 60;
+        sprWidget.fillRect(0, 0, subW, subH, bdBg);
+        drawFittedItalicText(sprWidget, buf, subW / 2, subH / 2, 44.0f, 180, COL_WHITE, DATUM_MC);
+        blitWidgetNoTx(502 - subW / 2, r2Y + r2H / 2 + 2 - subH / 2, subW, subH);
+      }
+      lastDeltaCs     = dCs;
+      lastDeltaFaster = isFaster;
+    }
+
+    int wInt = (int)(telem.waterTempC + 0.5f);
+    if (wInt != lastWaterInt) {
+      int subW = 160, subH = 60;
+      sprWidget.fillRect(0, 0, subW, subH, COL_CARD_TOP);
+      snprintf(buf, sizeof(buf), "%d C", wInt);
+      drawFittedItalicText(sprWidget, buf, subW / 2, subH / 2, 44.0f, 156,
+                           getWaterColor(telem.waterTempC, isPlus), DATUM_MC);
+      blitWidgetNoTx(107 - subW / 2, r3Y + r3H / 2 + 8 - subH / 2, subW, subH);
+      lastWaterInt = wInt;
+    }
+
+    int sSec = getSessionDisplaySec();
+    int sSt  = getSessionTimerStateCode();
+    if (sSec != lastSessionSec || sSt != lastSessionState) {
+      updateSessionTimerCardImmediate();
+    }
+
+    int fInt = (int)(telem.fuelPct + 0.5f);
+    if (fInt != lastFuelInt) {
+      int boxTop = r3Y + r3H - 96;
+      int boxH   = 88;
+      sprWidget.fillRect(0, 0, 180, boxH, COL_CARD_TOP);
+      drawFittedItalicText(sprWidget, "FUEL", 4, 28, 14.0f, 60, COL_SLATE_400, DATUM_ML);
+      uint16_t fCol = getFuelColor(telem.fuelPct, isPlus);
+      snprintf(buf, sizeof(buf), "%d%%", fInt);
+      drawFittedItalicText(sprWidget, buf, 178, 28, 44.0f, 108, fCol, DATUM_MR);
+      sprWidget.fillRoundRect(4, 72, 172, 12, 4, COL_CARD_DARK);
+      int fFill = (int)(clampf(telem.fuelPct, 0.0f, 100.0f) * 0.01f * 172);
+      if (fFill > 0) sprWidget.fillRoundRect(4, 72, fFill, 12, 4, fCol);
+      blitWidgetNoTx(420, boxTop, 180, boxH);
+      lastFuelInt = fInt;
+    }
+    return;
   }
-  telem.deltaSec = sinf(simTime * 0.7f) * 0.45f;
 
-  static float trailAcc = 0.0f;
-  trailAcc += dt;
-  if (trailAcc >= 0.04f) {
-    trailAcc = 0.0f;
-    if (gTrailCount < G_TRAIL_MAX) {
-      gTrail[gTrailCount++] = {telem.latG - gZeroLat, telem.lonG - gZeroLon};
+  // P3: PEDAL 部分更新
+  if (currentPage == 2) {
+    int stInt = (int)roundf(telem.steerDeg);
+    if (nowMs - lastGBallMs >= 65) {
+      lastGBallMs = nowMs;
+      bool steerMoved = (abs(stInt - lastSteerDrawDeg) >= 2);
+      if (steerMoved) {
+        lastSteerDrawDeg = stInt;
+        sprFrame.fillRect(P3_SG_BOX_X, P3_SG_BOX_Y, P3_SG_BOX_W, P3_SG_BOX_H, COL_CARD_TOP);
+        drawSteerWithGBallWidget(sprFrame, P3_SG_CX, P3_SG_CY, P3_SG_STEER_R, P3_SG_GBALL_R, telem.steerDeg);
+        pushSubCanvas(sprFrame, P3_SG_BOX_X, P3_SG_BOX_Y, P3_SG_BOX_W, P3_SG_BOX_H,
+                      P3_SG_BOX_X, P3_SG_BOX_Y);
+      } else {
+        int gSide = (P3_SG_GBALL_R + 3) * 2;
+        int gx0   = P3_SG_CX - (P3_SG_GBALL_R + 3);
+        int gy0   = P3_SG_CY - (P3_SG_GBALL_R + 3);
+        drawGBallWidget(sprFrame, P3_SG_CX, P3_SG_CY, P3_SG_GBALL_R);
+        pushSubCanvas(sprFrame, gx0, gy0, gSide, gSide, gx0, gy0);
+      }
+
+      float totalG = sqrtf(telem.latG * telem.latG + telem.lonG * telem.lonG);
+      sprWidget.fillRect(0, 0, 148, 34, COL_CARD_TOP);
+      snprintf(buf, sizeof(buf), "%.2f G", totalG);
+      drawFittedItalicText(sprWidget, buf, 144, 17, 28.0f, 140, COL_CYAN, DATUM_MR);
+      blitWidgetNoTx(726, 101, 148, 34);
+
+      sprWidget.fillRect(0, 0, 420, 30, COL_CARD_TOP);
+      snprintf(buf, sizeof(buf), "LAT %+.2fG   LON %+.2fG", telem.latG, telem.lonG);
+      drawFittedItalicText(sprWidget, buf, 210, 15, 18.0f, 410, COL_SLATE_200, DATUM_MC);
+      blitWidgetNoTx(P3_SG_CX - 210, 663, 420, 30);
+    }
+
+    if (telem.gear != lastGearInt) {
+      int subW = 140, subH = 104;
+      sprWidget.fillRect(0, 0, subW, subH, COL_CARD_TOP);
+      sprWidget.setClipRect(0, 0, subW, subH);
+      drawFittedItalicText(sprWidget, gearToStr(telem.gear), subW / 2, 58, 68.0f, 130,
+                           (telem.gear == 7) ? COL_RED_BRIGHT : ((telem.gear == 0) ? COL_GREEN : COL_WHITE),
+                           DATUM_MC);
+      sprWidget.clearClipRect();
+      blitWidgetNoTx(153 - subW / 2, 124, subW, subH);
+      lastGearInt = telem.gear;
+    }
+
+    int spdInt = (int)(telem.speedKmh + 0.5f);
+    if (spdInt != lastSpeedInt) {
+      int subW = 264, subH = 112;
+      sprWidget.fillRect(0, 0, subW, subH, COL_CARD_TOP);
+      sprWidget.setClipRect(0, 0, subW, subH);
+      snprintf(buf, sizeof(buf), "%d", spdInt);
+      drawFittedItalicText(sprWidget, buf, subW / 2, 66, 80.0f, 254, COL_WHITE, DATUM_MC, 0, "888");
+      sprWidget.clearClipRect();
+      blitWidgetNoTx(153 - subW / 2, 254, subW, subH);
+      lastSpeedInt = spdInt;
+    }
+
+    if (abs(stInt - lastSteerInt) >= 1) {
+      int subW = 230, subH = 54;
+      sprWidget.fillRect(0, 0, subW, subH, COL_CARD_TOP);
+      snprintf(buf, sizeof(buf), "%+d deg", stInt);
+      drawFittedItalicText(sprWidget, buf, subW / 2, subH / 2, 44.0f, 224, COL_SLATE_200, DATUM_MC);
+      blitWidgetNoTx(153 - subW / 2, 440 - subH / 2, subW, subH);
+      lastSteerInt = stInt;
+    }
+
+    int lapStep = (int)(telem.lapTimeSec * 5.0f);
+    int dStep   = (int)(telem.deltaSec * 25.0f);
+    if (lapStep != lastLapTimeCs || dStep != lastDeltaCs) {
+      sprWidget.fillRect(0, 0, 220, 128, COL_CARD_TOP);
+      formatLapTimePrime(telem.lapTimeSec, buf, sizeof(buf));
+      drawFittedItalicText(sprWidget, buf, 110, 24, 28.0f, 214, COL_WHITE, DATUM_MC);
+      snprintf(buf, sizeof(buf), "%+.2f", telem.deltaSec);
+      drawFittedItalicText(sprWidget, buf, 110, 96, 44.0f, 214,
+                           (telem.deltaSec <= 0.0f) ? COL_GREEN : COL_RED_BRIGHT, DATUM_MC);
+      blitWidgetNoTx(153 - 110, 538, 220, 128);
+      lastLapTimeCs = lapStep;
+      lastDeltaCs   = dStep;
+    }
+
+    int brkInt  = (int)(telem.brakePct + 0.5f);
+    int brkPeak = (int)(telem.brakePeakPct + 0.5f);
+    int thrInt  = (int)(telem.throttlePct + 0.5f);
+    if (abs(brkInt - lastBrkInt) >= 2 || abs(brkPeak - lastBrkPeakInt) >= 2) {
+      sprFrame.fillRect(932, 148, 144, 484, COL_CARD_TOP);
+      drawVerticalBar(sprFrame, 944, 178, 120, 448, telem.brakePct, telem.brakePeakPct, COL_RED_BRIGHT, "BRAKE");
+      pushSubCanvas(sprFrame, 932, 148, 144, 484, 932, 148);
+      lastBrkInt     = brkInt;
+      lastBrkPeakInt = brkPeak;
+    }
+    if (abs(thrInt - lastThrInt) >= 2) {
+      sprFrame.fillRect(1092, 148, 144, 484, COL_CARD_TOP);
+      drawVerticalBar(sprFrame, 1104, 178, 120, 448, telem.throttlePct, 0.0f, COL_GREEN, "THROTTLE");
+      pushSubCanvas(sprFrame, 1092, 148, 144, 484, 1092, 148);
+      lastThrInt = thrInt;
+    }
+    return;
+  }
+
+  // P4: ROAD 部分更新
+  if (abs(telem.rpm - lastRpmInt) >= 30) {
+    const int tx = 24, ty = 120, tw = SCR_W - 48, th = 88;
+    bool colorFlipped = (lastRoadTachoRpm < 0) ||
+                        ((lastRoadTachoRpm >= shiftLimitRpm) != (telem.rpm >= shiftLimitRpm));
+    if (colorFlipped) {
+      drawRoadWhiteTachoBar(sprFrame, tx, ty, tw, th, telem.rpm, false);
+      pushSubCanvas(sprFrame, tx, ty, tw, th, tx, ty);
     } else {
-      for (int i = 0; i < G_TRAIL_MAX - 1; i++) gTrail[i] = gTrail[i + 1];
-      gTrail[G_TRAIL_MAX - 1] = {telem.latG - gZeroLat, telem.lonG - gZeroLon};
+      int oldW = (int)(clampf((float)lastRoadTachoRpm / 9000.0f, 0.0f, 1.0f) * tw);
+      int newW = (int)(clampf((float)telem.rpm        / 9000.0f, 0.0f, 1.0f) * tw);
+      int x0   = clampi(tx + min(oldW, newW) - 4, tx, tx + tw);
+      int x1   = clampi(tx + max(oldW, newW) + 4, tx, tx + tw);
+      int uw   = x1 - x0;
+      if (uw > 0) {
+        sprFrame.setClipRect(x0, ty, uw, th);
+        drawRoadWhiteTachoBar(sprFrame, tx, ty, tw, th, telem.rpm, false);
+        sprFrame.clearClipRect();
+        pushSubCanvas(sprFrame, x0, ty, uw, th, x0, ty);
+      }
+    }
+    lastRoadTachoRpm = telem.rpm;
+
+    sprWidget.fillRect(0, 0, 232, 72, COL_ROAD_BG);
+    snprintf(buf, sizeof(buf), "%d", telem.rpm);
+    drawFittedItalicText(sprWidget, buf, 228, 38, 68.0f, 224, COL_WHITE, DATUM_MR);
+    blitWidgetNoTx(866, 386, 232, 72);
+    lastRpmInt = telem.rpm;
+  }
+
+  int spdInt = (int)(telem.speedKmh + 0.5f);
+  if (spdInt != lastSpeedInt) {
+    sprWidget.fillRect(0, 0, 252, 92, COL_ROAD_BG);
+    sprWidget.setClipRect(0, 0, 252, 92);
+    snprintf(buf, sizeof(buf), "%d", spdInt);
+    drawFittedItalicText(sprWidget, buf, 246, 52, 80.0f, 244, COL_WHITE, DATUM_MR, 0, "888");
+    sprWidget.clearClipRect();
+    blitWidgetNoTx(848, 246, 252, 92);
+    lastSpeedInt = spdInt;
+  }
+
+  if (telem.gear != lastGearInt) {
+    sprWidget.fillRect(0, 0, ROAD_GEAR_BOX_W, ROAD_GEAR_BOX_H, COL_ROAD_BG);
+    drawRoadGiantGear(sprWidget,
+                      ROAD_GEAR_CX - ROAD_GEAR_BOX_X,
+                      ROAD_GEAR_CY - ROAD_GEAR_BOX_Y,
+                      telem.gear);
+    blitWidgetNoTx(ROAD_GEAR_BOX_X, ROAD_GEAR_BOX_Y, ROAD_GEAR_BOX_W, ROAD_GEAR_BOX_H);
+    lastGearInt = telem.gear;
+  }
+
+  if (telem.lightBits != lastLightBits) {
+    sprWidget.fillRect(0, 0, 200, 220, COL_ROAD_BG);
+    drawTurnArrowIcon(sprWidget, 46,  36, false, (telem.lightBits & LBIT_TURN_L)  != 0);
+    drawLowBeamIcon(sprWidget,   46,  114, (telem.lightBits & LBIT_LOW_SML) != 0, COL_ROAD_BG);
+    drawParkBrakeIcon(sprWidget, 152, 114, (telem.lightBits & LBIT_PARKBK)  != 0);
+    drawHighBeamIcon(sprWidget,  46,  190, (telem.lightBits & LBIT_HIGH)    != 0, COL_ROAD_BG);
+    blitWidgetNoTx(46, 220, 200, 220);
+
+    sprWidget.fillRect(0, 0, 80, 60, COL_ROAD_BG);
+    drawTurnArrowIcon(sprWidget, 40, 30, true, (telem.lightBits & LBIT_TURN_R) != 0);
+    blitWidgetNoTx(1148, 226, 80, 60);
+    lastLightBits = telem.lightBits;
+  }
+
+  int thrInt = (int)(telem.throttlePct + 0.5f);
+  int brkInt = (int)(telem.brakePct + 0.5f);
+  bool thrChanged = (abs(thrInt - lastThrInt) >= 2);
+  bool brkChanged = (abs(brkInt - lastBrkInt) >= 2);
+  if (thrChanged) {
+    sprWidget.fillRect(0, 0, 120, 54, COL_ROAD_BG);
+    snprintf(buf, sizeof(buf), "%d", thrInt);
+    drawFittedItalicText(sprWidget, buf, 60, 28, 44.0f, 116, COL_WHITE, DATUM_MC);
+    blitWidgetNoTx(276, 266, 120, 54);
+    lastThrInt = thrInt;
+  }
+  if (brkChanged) {
+    sprWidget.fillRect(0, 0, 120, 54, COL_ROAD_BG);
+    snprintf(buf, sizeof(buf), "%d", brkInt);
+    drawFittedItalicText(sprWidget, buf, 60, 28, 44.0f, 116, COL_WHITE, DATUM_MC);
+    blitWidgetNoTx(276, 382, 120, 54);
+    lastBrkInt = brkInt;
+  }
+
+  int wInt = (int)(telem.waterTempC + 0.5f);
+  if (wInt != lastWaterInt) {
+    sprWidget.fillRect(0, 0, 160, 76, COL_ROAD_BG);
+    snprintf(buf, sizeof(buf), "%d", wInt);
+    drawFittedItalicText(sprWidget, buf, 80, 38, 68.0f, 152,
+                         getWaterColor(telem.waterTempC, true) == COL_RED_BRIGHT ? COL_RED_BRIGHT : COL_WHITE, DATUM_MC);
+    blitWidgetNoTx(140, 544, 160, 76);
+    lastWaterInt = wInt;
+  }
+
+  int fInt = (int)(telem.fuelPct + 0.5f);
+  bool fuelChanged = (fInt != lastFuelInt);
+  if (fuelChanged) {
+    sprWidget.fillRect(0, 0, 160, 76, COL_ROAD_BG);
+    snprintf(buf, sizeof(buf), "%d", fInt);
+    drawFittedItalicText(sprWidget, buf, 80, 38, 68.0f, 152,
+                         getFuelColor(telem.fuelPct, true) == COL_AMBER ? COL_AMBER : COL_WHITE, DATUM_MC);
+    blitWidgetNoTx(895, 544, 160, 76);
+    lastFuelInt = fInt;
+  }
+
+  if (thrChanged || brkChanged) {
+    const int barX = 360, barW = 460, midRel = barW / 2;
+    sprWidget.fillRect(0, 0, barW, 28, COL_ROAD_FTR);
+    sprWidget.fillRect(0, 2, barW, 24, COL_ROAD_BG);
+    int brkW = (int)(clampf(telem.brakePct, 0.0f, 100.0f) * 0.01f * (barW / 2 - 4));
+    int accW = (int)(clampf(telem.throttlePct, 0.0f, 100.0f) * 0.01f * (barW / 2 - 4));
+    if (brkW > 0) sprWidget.fillRect(midRel - 2 - brkW, 4, brkW, 20, COL_RED_BRIGHT);
+    if (accW > 0) sprWidget.fillRect(midRel + 2, 4, accW, 20, COL_GREEN);
+    sprWidget.drawFastVLine(midRel, 0, 28, COL_WHITE);
+    blitWidgetNoTx(barX, ROAD_FTR_Y + 34, barW, 28);
+  }
+
+  int b10  = (int)(telem.battVolt * 10.0f + 0.5f);
+  int aInt = (int)roundf(telem.ambientTempC);
+  if (fuelChanged || b10 != lastBattTenth || aInt != lastAmbInt) {
+    drawRoadFooterBar(sprFrame, ROAD_FTR_Y, false);
+    if (fuelChanged) {
+      pushSubCanvas(sprFrame, 0, ROAD_FTR_Y, 310, SCR_H - ROAD_FTR_Y, 0, ROAD_FTR_Y);
+    }
+    if (b10 != lastBattTenth) {
+      pushSubCanvas(sprFrame, 880, ROAD_FTR_Y + 30, 180, 40, 880, ROAD_FTR_Y + 30);
+      lastBattTenth = b10;
+    }
+    if (aInt != lastAmbInt) {
+      pushSubCanvas(sprFrame, 1090, ROAD_FTR_Y + 30, 160, 40, 1090, ROAD_FTR_Y + 30);
+      lastAmbInt = aInt;
     }
   }
 }
 
-// --- CAN (AiM Solo 2 DL) ポーリング ---
-static void pollCanBus() {
-  if (!canOk) return;
-  twai_message_t msg;
-  while (twai_receive(&msg, 0) == ESP_OK) {
-    isDemoMode = false; // 実車CANを受信したら自動でCANモードへ
-    if (msg.identifier == 0x420 && msg.data_length_code >= 8) {
-      telem.rpm        = (int)((msg.data[0] << 8) | msg.data[1]);
-      telem.speedKmh   = ((msg.data[2] << 8) | msg.data[3]) * 0.1f;
-      telem.waterTempC = ((int16_t)((msg.data[6] << 8) | msg.data[7])) * 0.1f;
-    } else if (msg.identifier == 0x421 && msg.data_length_code >= 8) {
-      telem.fuelPct    = clampf((float)((msg.data[0] << 8) | msg.data[1]), 0.0f, 100.0f);
-      telem.lapCount   = (int)((msg.data[2] << 8) | msg.data[3]);
-      telem.lapTimeSec = ((msg.data[4] << 8) | msg.data[5]) * 0.01f;
-      telem.deltaSec   = ((int16_t)((msg.data[6] << 8) | msg.data[7])) * 0.01f;
-    } else if (msg.identifier == 0x422 && msg.data_length_code >= 8) {
-      telem.throttlePct = clampf(((msg.data[2] << 8) | msg.data[3]) * 0.1f, 0.0f, 100.0f);
-      telem.brakePct    = clampf(((msg.data[4] << 8) | msg.data[5]) * 0.1f, 0.0f, 100.0f);
-      telem.brakeMpa    = telem.brakePct * 0.115f;
-      telem.lastLapSec  = ((msg.data[6] << 8) | msg.data[7]) * 0.01f;
-    } else if (msg.identifier == 0x423 && msg.data_length_code >= 8) {
-      telem.steerDeg = ((int16_t)((msg.data[0] << 8) | msg.data[1])) * 0.1f;
-      telem.latG     = ((int16_t)((msg.data[4] << 8) | msg.data[5])) * 0.01f;
-      telem.lonG     = ((int16_t)((msg.data[6] << 8) | msg.data[7])) * 0.01f;
-    }
+// =========================================================================
+// タッチ操作（上部ワイド判定・セッションタイマー開始/一時停止/長押しリセット・スワイプ）
+// =========================================================================
+static void applyShiftCycle() {
+  shiftLimitRpm += 200;
+  if (shiftLimitRpm > 8600) shiftLimitRpm = 5000;
+  playToneUp();
+  updateHeaderBtnImmediate(true, false, false);
+  scheduleNvsSave();
+}
+
+static void applyBrtNext() {
+  brtIdx = (brtIdx + 1) % BRT_COUNT;
+  bool wantNight = (brtIdx == 0);
+  bool paletteChanged = (wantNight != isNightPalette);
+  if (paletteChanged) {
+    applyColorPalette(wantNight);
+    for (int i = 0; i < NUM_PAGES; i++) pageCacheDirty[i] = true;
+  }
+  M5.Display.setBrightness(BRT_PWM[brtIdx]);
+  playToneTap();
+  if (paletteChanged) {
+    renderFullFrame();
+  } else {
+    updateHeaderBtnImmediate(false, true, false);
+  }
+  scheduleNvsSave();
+}
+
+static void applyModeToggle() {
+  demoMode = !demoMode;
+  resetFuelMedianFilter(millis());
+  if (!demoMode) {
+    // CANモード切替時：次回SD診断ログを新規120秒記録できるよう準備＆燃料即スナップ
+    canLogSecWritten = 0;
+    canLogHeaderDone = false;
+    portENTER_CRITICAL(&canMux);
+    canLive.fuelSnapped = false;
+    portEXIT_CRITICAL(&canMux);
+  } else {
+    telem.fuelRawPct = 72.0f;
+    telem.fuelPct    = 72.0f;
+  }
+  playToneMode();
+  updateHeaderBtnImmediate(false, false, true);
+  updateLampImmediate();
+}
+
+static void cycleDemoLampState() {
+  if (demoMode && !bleConnected) {
+    demoLampStep = (demoLampStep + 1) % 4;
+    playToneTap();
+    updateLampImmediate();
   }
 }
 
-// --- タッチ＆スワイプ処理 ---
-static void handleTap(int x, int y) {
-  Serial.printf("[TAP] page=%d x=%d y=%d\n", currentPage, x, y);
-  staticDirty = true;
-
-  // P4 STREET 操作
-  if (currentPage == 3) {
-    if (p4MenuOpen && x >= 24 && x <= 540 && y >= 145 && y <= 575) {
-      int row = (y - 148) / 70;
-      if (row >= 0 && row < 6) {
-        p4SelectedRow = row;
-        if (row == 0)      switchPage(0);
-        else if (row == 3) switchPage(1);
-        else if (row == 4) switchPage(2);
-        else if (row == 1) {
-          int nextIdx = 0;
-          for (int k = 0; k < REV_PRESET_COUNT; k++) {
-            if (REV_PRESETS[k] > shiftLimitRpm) { nextIdx = k; break; }
-          }
-          shiftLimitRpm = REV_PRESETS[nextIdx];
-          rebuildTachoCache();
-          markAllPageCachesDirty();
-          saveSettings();
-          beepClick(1318, 35);
-        } else if (row == 5) {
-          lampState = (lampState + 1) % 4;
-          markAllPageCachesDirty();
-          beepClick(1046, 35);
-        } else {
-          pageCacheDirty[3] = true;
-          beepClick(880, 30);
-        }
+static void handleTap(int x, int y, uint32_t holdMs) {
+  if (y <= 98) {
+    for (int i = 0; i < 4; i++) {
+      int tx0 = HDR_TAB_X0 + i * (HDR_TAB_W + HDR_TAB_SP) - 3;
+      int tx1 = tx0 + HDR_TAB_W + 6;
+      if (x >= tx0 && x <= tx1) {
+        switchPage(i);
         return;
       }
     }
-    // 右側タコメーター領域タップで左メニュー開閉
-    if (x >= 600) {
-      p4MenuOpen = !p4MenuOpen;
-      pageCacheDirty[3] = true;
-      beepClick(987, 30);
-    }
+    if (x >= HDR_SHF_X - 4 && x <= HDR_SHF_X + HDR_SHF_W + 4) { applyShiftCycle();    return; }
+    if (x >= HDR_BRT_X - 4 && x <= HDR_BRT_X + HDR_BRT_W + 4) { applyBrtNext();       return; }
+    if (x >= HDR_LMP_X - 4 && x <= HDR_LMP_X + HDR_LMP_W + 4) { cycleDemoLampState(); return; }
+    if (x >= HDR_MOD_X - 4 && x <= SCR_W)                     { applyModeToggle();    return; }
     return;
   }
 
-  // P1〜P3 コントロールバー (y = 42..88)
-  if (y >= 40 && y <= 90) {
-    if (x >= 10 && x <= 130)      { switchPage(0); return; }
-    if (x >= 132 && x <= 252)     { switchPage(1); return; }
-    if (x >= 254 && x <= 372)     { switchPage(2); return; }
-    if (x >= 374 && x <= 496)     { switchPage(3); return; }
+  if (currentPage == 0 || currentPage == 1) {
+    bool isPlus = (currentPage == 1);
+    int topY, r1Y, r1H, r2Y, r2H, r3Y, r3H;
+    getP12RowMetrics(isPlus, topY, r1Y, r1H, r2Y, r2H, r3Y, r3H);
 
-    if (x >= 604 && x <= 640) {
-      shiftLimitRpm = max(3000, shiftLimitRpm - 250);
-      rebuildTachoCache();
-      markAllPageCachesDirty();
-      saveSettings();
-      beepClick(880, 30);
+    if (x >= 960 && x <= 1270 && y >= topY && y <= topY + 56) {
+      circuitIdx = (circuitIdx + 1) % 4;
+      playToneTap();
+      renderFullFrame();
+      scheduleNvsSave();
       return;
     }
-    if (x >= 690 && x <= 728) {
-      shiftLimitRpm = min(9000, shiftLimitRpm + 250);
-      rebuildTachoCache();
-      markAllPageCachesDirty();
-      saveSettings();
-      beepClick(1174, 30);
-      return;
-    }
-    // 画面輝度 (BRT) 段階切替: 25% -> 45% -> 65% -> 85% -> 100%
-    if (x >= 732 && x <= 836) {
-      static const int BRT_STEPS[5] = {25, 45, 65, 85, 100};
-      int nextBrt = BRT_STEPS[0];
-      for (int k = 0; k < 5; k++) {
-        if (BRT_STEPS[k] > brightnessPct) { nextBrt = BRT_STEPS[k]; break; }
+
+    if (x >= 208 && x <= 410 && y >= r3Y && y <= r3Y + r3H) {
+      // 右上プリセットバッジ領域をタップ：10分 -> 15分 -> 20分 -> 30分 切替
+      if (x >= 324 && y <= r3Y + 46) {
+        sessionPresetIdx    = (sessionPresetIdx + 1) % 4;
+        sessionTimerRunning = false;
+        telem.sessionSec    = (float)(SESSION_PRESET_MIN[sessionPresetIdx] * 60);
+        playToneTap();
+        scheduleNvsSave();
+      } else if (holdMs >= 700) {
+        // 長押し：選択中プリセット時間へリセット＆停止
+        sessionTimerRunning = false;
+        telem.sessionSec    = (float)(SESSION_PRESET_MIN[sessionPresetIdx] * 60);
+        playToneDown();
+      } else {
+        // 短押し：カウントダウン開始 / 一時停止（00:00終了後は自動リセットして即開始）
+        if (getSessionDisplaySec() <= 0) {
+          telem.sessionSec    = (float)(SESSION_PRESET_MIN[sessionPresetIdx] * 60);
+          sessionTimerRunning = true;
+          playToneUp();
+        } else {
+          sessionTimerRunning = !sessionTimerRunning;
+          if (sessionTimerRunning) playToneUp(); else playToneTap();
+        }
       }
-      brightnessPct = nextBrt;
-      M5.Display.setBrightness((uint8_t)((brightnessPct * 255) / 100));
-      markAllPageCachesDirty();
-      saveSettings();
-      beepClick(1046, 30);
+      updateSessionTimerCardImmediate();
       return;
     }
-    if (x >= 1000 && x <= 1134) {
-      lampState = (lampState + 1) % 4;
-      markAllPageCachesDirty();
-      beepClick(1046, 30);
-      return;
-    }
-    if (x >= 1138 && x <= 1272) {
-      isDemoMode = !isDemoMode;
-      markAllPageCachesDirty();
-      beepClick(1318, 35);
-      return;
-    }
-  }
-
-  // P1: LAPリセット & コース切替
-  if (currentPage == 0) {
-    if (x >= 10 && x <= 215 && y >= 96 && y <= 286) {
-      telem.lapCount = 0;
-      telem.lapTimeSec = 0.0f;
-      pageCacheDirty[0] = true;
-      beepClick(784, 40);
-      return;
-    }
-    if (x >= 900 && x <= 1265 && y >= 96 && y <= 150) {
-      circuitIdx = (circuitIdx + 1) % CIRCUIT_COUNT;
-      rebuildCarbonCache();
-      markAllPageCachesDirty();
-      saveSettings();
-      beepClick(1174, 35);
-      return;
-    }
-  }
-
-  // P2: G-BALL ゼロ点較正
-  if (currentPage == 1 && x >= 645 && y >= 96) {
-    gZeroLat = telem.latG;
-    gZeroLon = telem.lonG;
-    gTrailCount = 0;
-    beepClick(1318, 45);
-    return;
   }
 }
 
 static void pollTouch() {
-  M5.update();
-  auto cnt = M5.Touch.getCount();
-  if (cnt > 0) {
-    auto det = M5.Touch.getDetail(0);
+  auto td = M5.Touch.getDetail();
+  if (td.isPressed()) {
     if (!touchTracking) {
       touchTracking = true;
-      touchConsumed = false;
-      touchStartX = touchLastX = det.x;
-      touchStartY = touchLastY = det.y;
-      touchMoved = false;
-      Serial.printf("[TOUCH DOWN] x=%d y=%d\n", det.x, det.y);
-
-      // 上部コントロールバー(P1-P3)とP4左メニューは触れた瞬間に即反応！
-      if ((currentPage != 3 && det.y <= 104) ||
-          (currentPage == 3 && p4MenuOpen && det.x >= 24 && det.x <= 540 && det.y >= 145 && det.y <= 575)) {
-        touchConsumed = true;
-        handleTap(det.x, det.y);
-      }
+      touchStartX   = td.x;
+      touchStartY   = td.y;
+      touchLastX    = td.x;
+      touchLastY    = td.y;
+      touchStartMs  = millis();
     } else {
-      touchLastX = det.x;
-      touchLastY = det.y;
-      int dx = touchLastX - touchStartX;
-      int dy = touchLastY - touchStartY;
-      if (!touchConsumed && (abs(dx) > 18 || abs(dy) > 18)) {
-        touchMoved = true;
-      }
-      // スワイプは指を離すのを待たず、65px以上動いた瞬間に即ページ切替！
-      if (!touchConsumed && abs(dx) > 65 && abs(dx) > abs(dy) * 1.2f) {
-        touchConsumed = true;
-        if (dx < 0) switchPage(currentPage + 1);
-        else        switchPage(currentPage - 1);
-      }
+      touchLastX = td.x;
+      touchLastY = td.y;
     }
   } else if (touchTracking) {
-    bool wasConsumed = touchConsumed;
     touchTracking = false;
-    touchConsumed = false;
-    if (!wasConsumed && !touchMoved) {
-      handleTap(touchStartX, touchStartY);
+    int dx = touchLastX - touchStartX;
+    int dy = touchLastY - touchStartY;
+    uint32_t holdMs = millis() - touchStartMs;
+
+    if (abs(dx) >= 65 && abs(dx) > abs(dy) * 1.4f && touchStartY > 96) {
+      if (dx < 0) switchPage(currentPage + 1);
+      else        switchPage(currentPage - 1);
+    } else if (abs(dx) < 55 && abs(dy) < 55) {
+      handleTap(touchStartX, touchStartY, holdMs);
     }
   }
 }
 
-static bool drawSplashImageFromSd(const char* path, bool isPng) {
-  if (!SD_MMC.exists(path)) return false;
-  File f = SD_MMC.open(path, FILE_READ);
-  if (!f) return false;
-  size_t sz = f.size();
-  if (sz < 16) { f.close(); return false; }
-  uint8_t* buf = (uint8_t*)ps_malloc(sz);
-  if (!buf) { f.close(); return false; }
-  size_t rd = f.read(buf, sz);
-  f.close();
-  bool ok = false;
-  if (rd == sz) {
-    Serial.printf("[SPLASH] Drawing %s (%u bytes)\n", path, (unsigned)sz);
-    if (isPng) {
-      ok = M5.Display.drawPng(buf, sz, 0, 0, 1280, 720, 0, 0, 0.0f, 0.0f, datum_t::middle_center);
-    } else {
-      ok = M5.Display.drawJpg(buf, sz, 0, 0, 1280, 720, 0, 0, 0.0f, 0.0f, datum_t::middle_center);
+// =========================================================================
+// CAN通信（TWAI 1Mbps Normal Mode ACK応答・Core 0 専用受信タスク・SC正式配置）
+// =========================================================================
+static inline int16_t readI16LE(const uint8_t* d) {
+  return (int16_t)((uint16_t)d[0] | ((uint16_t)d[1] << 8));
+}
+static inline uint16_t readU16LE(const uint8_t* d) {
+  return (uint16_t)((uint16_t)d[0] | ((uint16_t)d[1] << 8));
+}
+static inline bool isAimValidWord(uint16_t w) {
+  return (w != AIM_NA_WORD);
+}
+
+// Core 0 専用タスク：画面描画の影響を一切受けず 1Mbps CAN を全フレーム取りこぼしゼロ受信
+static void canRxTask(void* param) {
+  (void)param;
+  uint32_t alerts = 0;
+  twai_message_t msg;
+
+  for (;;) {
+    if (twai_read_alerts(&alerts, 0) == ESP_OK) {
+      if (alerts & TWAI_ALERT_BUS_OFF) {
+        portENTER_CRITICAL(&canMux);
+        canLive.busOffCount++;
+        portEXIT_CRITICAL(&canMux);
+        twai_initiate_recovery();
+      }
+      if (alerts & TWAI_ALERT_BUS_RECOVERED) {
+        twai_start();
+      }
+      if (alerts & TWAI_ALERT_RX_QUEUE_FULL) {
+        portENTER_CRITICAL(&canMux);
+        canLive.rxFullCount++;
+        portEXIT_CRITICAL(&canMux);
+      }
+    }
+
+    if (twai_receive(&msg, pdMS_TO_TICKS(10)) != ESP_OK) continue;
+
+    int burst = 0;
+    do {
+      burst++;
+      if (!msg.rtr) {
+        uint32_t nowMs = millis();
+        const uint8_t* d = msg.data;
+        uint8_t dlc = (msg.data_length_code <= 8) ? msg.data_length_code : 8;
+
+        portENTER_CRITICAL(&canMux);
+        canLive.rxCount++;
+        canLive.lastRxMs = nowMs;
+
+        // 全IDスニファ記録（未知ID・実測Hz・生バイト解析用）
+        int slot = -1;
+        for (int i = 0; i < MAX_CAN_TRACK_IDS; i++) {
+          if (canSnaps[i].used && canSnaps[i].id == msg.identifier) { slot = i; break; }
+          if (!canSnaps[i].used && slot < 0) slot = i;
+        }
+        if (slot >= 0) {
+          canSnaps[slot].used     = true;
+          canSnaps[slot].id       = msg.identifier;
+          canSnaps[slot].dlc      = dlc;
+          canSnaps[slot].totalCnt++;
+          canSnaps[slot].lastMs   = nowMs;
+          memcpy(canSnaps[slot].data, d, dlc);
+        }
+
+        // 実機検証済み AiM SmartyCam ストリーム（0x420〜0x424, 50Hz）
+        if (dlc >= 8) {
+          uint16_t w0 = readU16LE(&d[0]);
+          uint16_t w1 = readU16LE(&d[2]);
+          uint16_t w2 = readU16LE(&d[4]);
+          uint16_t w3 = readU16LE(&d[6]);
+
+          switch (msg.identifier) {
+            case 0x420: { // CC01:RPM, CC02:Speed, CC03:Gear, CC04:WaterTemp(x10)
+              canLive.has0x420 = true;
+              canLive.rx420Count++;
+              if (isAimValidWord(w0)) canLive.rpm        = clampi((int)w0, 0, 12000);
+              if (isAimValidWord(w1)) canLive.speedKmh   = clampf(w1 * 0.1f, 0.0f, 350.0f);
+              if (isAimValidWord(w2)) {
+                int rawGear = (int)((int16_t)w2) / SC2_GEAR_DIV;
+                if (rawGear < 0 || rawGear == 7) canLive.gear = 7;
+                else canLive.gear = clampi(rawGear, 0, 6);
+              }
+              if (isAimValidWord(w3)) canLive.waterTempC = clampf(((int16_t)w3) * 0.1f, -40.0f, 180.0f);
+              break;
+            }
+            case 0x421: { // CC05..CC08: HeadTemp / EGT(LAP) / OilTemp / OilPress
+              break;
+            }
+            case 0x422: { // CC09:BrakePress(->LIGHT_BITS x100), CC10:Throttle(ECU PPS), CC11:BrakePos(ECU BRK P), CC12:Clutch
+              canLive.has0x422 = true;
+#if SC2_LIGHT_ON_0x422_CC09
+              if (isAimValidWord(w0)) {
+                // CC09(BrakePress)は常に x100 送信（例: 右=100, 左=200, ハザード=300, サイドB=1600）
+                uint16_t lb = (w0 >= 50) ? ((w0 + 50) / 100) : w0;
+#if SC2_SWAP_TURN_LR
+                uint16_t sw = lb & ~0x03u;
+                if (lb & 0x01u) sw |= LBIT_TURN_R;
+                if (lb & 0x02u) sw |= LBIT_TURN_L;
+                lb = sw;
+#endif
+                canLive.lightBits = lb & 0x1Fu;
+              }
+#else
+              if (isAimValidWord(w0)) {
+                int16_t rawBp = (int16_t)w0;
+                float bp = (rawBp <= 0) ? 0.0f : ((rawBp > 150) ? (rawBp * 0.1f) : (float)rawBp);
+                canLive.brakePct = clampf(bp, 0.0f, 100.0f);
+              }
+#endif
+              if (isAimValidWord(w1)) {
+                int16_t rawThr = (int16_t)w1;
+                float thr = (rawThr <= 0) ? 0.0f : ((rawThr > 100) ? (rawThr * 0.1f) : (float)rawThr);
+                canLive.throttlePct = clampf(thr, 0.0f, 100.0f);
+              }
+#if SC2_LIGHT_ON_0x422_CC09
+              if (isAimValidWord(w2)) {
+                // ECU BRK P(bar) を CC11 へ割当：離した際の -1bar(0xFFFF) 負圧ドリフトを 0% に丸める
+                int16_t rawBrk = (int16_t)w2;
+                float brk = (rawBrk <= 0) ? 0.0f : ((rawBrk > 150) ? (rawBrk * 0.1f) : (float)rawBrk);
+                canLive.brakePct = clampf(brk, 0.0f, 100.0f);
+              }
+#endif
+              break;
+            }
+            case 0x423: { // CC13:Steer(x10), CC14:Lambda(->ECU AMB T x100), CC15:LatG(x100), CC16:LonG(x100)
+              canLive.has0x423 = true;
+              if (isAimValidWord(w0)) {
+                // AiM SmartyCam CAN の Steering (0x423 W0) は 1 deg/LSB の符号あり整数
+                float stVal = ((int16_t)w0) * CAN_STEER_SCALE;
+#if CAN_INVERT_STEER
+                stVal = -stVal;
+#endif
+                canLive.steerDeg = clampf(stVal, -720.0f, 720.0f);
+              }
+
+              if (isAimValidWord(w1)) {
+                canLive.ambientTempC = clampf(((int16_t)w1) * 0.01f, -40.0f, 80.0f);
+              }
+              if (isAimValidWord(w2)) {
+                int16_t rawGx = (int16_t)w2;
+                float gx = (abs(rawGx) > 400) ? (rawGx * 0.001f) : (rawGx * 0.01f);
+#if CAN_INVERT_LAT_G
+                gx = -gx;
+#endif
+                canLive.latG = clampf(gx, -3.0f, 3.0f);
+              }
+              if (isAimValidWord(w3)) {
+                int16_t rawGy = (int16_t)w3;
+                float gy = (abs(rawGy) > 400) ? (rawGy * 0.001f) : (rawGy * 0.01f);
+#if CAN_INVERT_LON_G
+                gy = -gy;
+#endif
+                canLive.lonG = clampf(gy, -3.0f, 3.0f);
+              }
+              break;
+            }
+            case 0x424: { // CC17(W0):FuelLevel(%), CC18(W1):Battery/ExtVoltage(x10), CC19(W2):VertG, CC20(W3):HR
+              canLive.has0x424 = true;
+              if (isAimValidWord(w0)) {
+                float fl = (w0 > 100) ? (w0 * 0.1f) : (float)w0;
+                canLive.fuelRawPct = clampf(fl, 0.0f, 100.0f);
+                canLive.hasFuel    = true;
+              }
+              if (isAimValidWord(w1)) {
+                float bv = (w1 > 300) ? (w1 * 0.01f) : (w1 * 0.1f);
+                if (bv >= 2.5f && bv <= 18.0f) {
+                  canLive.battVolt = bv;
+                  canLive.hasBatt  = true;
+                }
+              }
+              break;
+            }
+            default:
+              break;
+          }
+        }
+        portEXIT_CRITICAL(&canMux);
+      }
+    } while (burst < 64 && twai_receive(&msg, 0) == ESP_OK);
+  }
+}
+
+static void initCanBus() {
+#if CAN_USE_NORMAL_MODE
+  twai_mode_t mode = TWAI_MODE_NORMAL;
+  const char* modeStr = "NORMAL (ACK ON, RX-only)";
+#else
+  twai_mode_t mode = TWAI_MODE_LISTEN_ONLY;
+  const char* modeStr = "LISTEN-ONLY (No ACK)";
+#endif
+
+  twai_general_config_t g_config = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, mode);
+  g_config.rx_queue_len = 128;
+  g_config.tx_queue_len = 4;
+  twai_timing_config_t  t_config = TWAI_TIMING_CONFIG_1MBITS();
+  twai_filter_config_t  f_config = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+
+  if (twai_driver_install(&g_config, &t_config, &f_config) == ESP_OK) {
+    if (twai_start() == ESP_OK) {
+      twai_reconfigure_alerts(TWAI_ALERT_BUS_OFF | TWAI_ALERT_BUS_RECOVERED |
+                              TWAI_ALERT_ERR_PASS | TWAI_ALERT_RX_QUEUE_FULL, nullptr);
+      canStarted = true;
+      xTaskCreatePinnedToCore(canRxTask, "canRxTask", 4096, nullptr, 3, &canTaskHandle, 0);
+      Serial.printf("[CAN] TWAI 1Mbps %s started on Core 0 (TX=53, RX=54)\n", modeStr);
+      return;
     }
   }
-  free(buf);
+  Serial.println("[CAN] TWAI init failed");
+}
+
+static void appendCanLogToSd(uint32_t nowMs) {
+  if (!sdFs || canLogSecWritten >= CAN_LOG_MAX_SEC) return;
+
+  CanIdSnap snaps[MAX_CAN_TRACK_IDS];
+  CanLiveState live;
+  portENTER_CRITICAL(&canMux);
+  memcpy(snaps, canSnaps, sizeof(snaps));
+  live = canLive;
+  portEXIT_CRITICAL(&canMux);
+
+  twai_status_info_t st = {};
+  if (canStarted) twai_get_status_info(&st);
+
+  if (!canLogHeaderDone) {
+    if (sdFs->exists(CAN_LOG_PATH)) {
+      File chk = sdFs->open(CAN_LOG_PATH, FILE_READ);
+      if (chk) {
+        size_t sz = chk.size();
+        chk.close();
+        if (sz > CAN_LOG_MAX_SZ) sdFs->remove(CAN_LOG_PATH);
+      }
+    }
+  }
+
+  File f = sdFs->open(CAN_LOG_PATH, FILE_APPEND);
+  if (!f) return;
+
+  if (!canLogHeaderDone) {
+    canLogHeaderDone = true;
+    f.printf("\n=== 38RACING CAN DIAG SESSION Rev6.7 (ms=%lu, mode=%s, demo=%d) ===\n",
+             (unsigned long)nowMs,
+             CAN_USE_NORMAL_MODE ? "NORMAL_ACK" : "LISTEN_ONLY",
+             demoMode ? 1 : 0);
+  }
+
+  f.printf("[t=%lus] totalRx=%lu hz=%u scHz=%u state=%d rxErr=%lu busErr=%lu missed=%lu ovr=%lu busOff=%lu\n",
+           (unsigned long)(nowMs / 1000), (unsigned long)live.rxCount,
+           (unsigned)canTotalHz, (unsigned)can420Hz,
+           (int)st.state, (unsigned long)st.rx_error_counter, (unsigned long)st.bus_error_count,
+           (unsigned long)st.rx_missed_count, (unsigned long)st.rx_overrun_count,
+           (unsigned long)live.busOffCount);
+
+  for (int i = 0; i < MAX_CAN_TRACK_IDS; i++) {
+    const auto& s = snaps[i];
+    if (!s.used) continue;
+    uint16_t u0 = readU16LE(&s.data[0]), u1 = readU16LE(&s.data[2]);
+    uint16_t u2 = readU16LE(&s.data[4]), u3 = readU16LE(&s.data[6]);
+    int16_t  i0 = readI16LE(&s.data[0]), i1 = readI16LE(&s.data[2]);
+    int16_t  i2 = readI16LE(&s.data[4]), i3 = readI16LE(&s.data[6]);
+    f.printf("  ID=0x%03lX (%2uHz,n=%lu) HEX=[%02X %02X %02X %02X %02X %02X %02X %02X] U16=[%u,%u,%u,%u] I16=[%d,%d,%d,%d]\n",
+             (unsigned long)s.id, (unsigned)s.hz, (unsigned long)s.totalCnt,
+             s.data[0], s.data[1], s.data[2], s.data[3],
+             s.data[4], s.data[5], s.data[6], s.data[7],
+             u0, u1, u2, u3, i0, i1, i2, i3);
+  }
+  f.printf("  DECODED: RPM=%d SPD=%.1f GEAR=%s(%d) WTR=%.1f THR=%.1f BRK=%.1f STR=%.1f AMB=%.1f GX=%.2f GY=%.2f BV=%.2f FL=%.1f LB=0x%02X\n",
+           live.rpm, live.speedKmh, gearToStr(live.gear), live.gear, live.waterTempC,
+           live.throttlePct, live.brakePct, live.steerDeg, live.ambientTempC,
+           live.latG, live.lonG, live.battVolt, live.fuelRawPct, live.lightBits);
+  f.close();
+  canLogSecWritten++;
+}
+
+static void dumpCanDiagnosticToSerial() {
+  CanIdSnap snapsCopy[MAX_CAN_TRACK_IDS];
+  CanLiveState liveCopy;
+  portENTER_CRITICAL(&canMux);
+  memcpy(snapsCopy, canSnaps, sizeof(snapsCopy));
+  liveCopy = canLive;
+  portEXIT_CRITICAL(&canMux);
+
+  twai_status_info_t st = {};
+  if (canStarted) twai_get_status_info(&st);
+
+  Serial.printf("[CAN DIAG] rx=%lu (tot=%uHz sc=%uHz) state=%d rxErr=%lu busErr=%lu missed=%lu ovr=%lu busOff=%lu sdLog=%lu/%lu\n",
+                (unsigned long)liveCopy.rxCount, (unsigned)canTotalHz, (unsigned)can420Hz, (int)st.state,
+                (unsigned long)st.rx_error_counter, (unsigned long)st.bus_error_count,
+                (unsigned long)st.rx_missed_count, (unsigned long)st.rx_overrun_count,
+                (unsigned long)liveCopy.busOffCount,
+                (unsigned long)canLogSecWritten, (unsigned long)CAN_LOG_MAX_SEC);
+  for (int i = 0; i < MAX_CAN_TRACK_IDS; i++) {
+    const auto& s = snapsCopy[i];
+    if (!s.used) continue;
+    Serial.printf("  0x%03lX (%2uHz) [%02X %02X %02X %02X %02X %02X %02X %02X] U16=[%u,%u,%u,%u]\n",
+                  (unsigned long)s.id, (unsigned)s.hz,
+                  s.data[0], s.data[1], s.data[2], s.data[3],
+                  s.data[4], s.data[5], s.data[6], s.data[7],
+                  readU16LE(&s.data[0]), readU16LE(&s.data[2]),
+                  readU16LE(&s.data[4]), readU16LE(&s.data[6]));
+  }
+}
+
+static void pollCanBus(uint32_t nowMs) {
+  CanLiveState liveCopy;
+  portENTER_CRITICAL(&canMux);
+  liveCopy = canLive;
+  portEXIT_CRITICAL(&canMux);
+
+  telem.canRxCount = liveCopy.rxCount;
+  telem.lastCanMs  = liveCopy.lastRxMs;
+
+  bool aliveNow = (liveCopy.rxCount > 0 && (nowMs - liveCopy.lastRxMs <= 1500));
+  if (aliveNow != telem.canAlive) {
+    telem.canAlive = aliveNow;
+    if (!aliveNow) {
+      canTotalHz = 0;
+      can420Hz   = 0;
+    }
+    if (!demoMode) updateHeaderBtnImmediate(false, false, true);
+  }
+
+  // !demoMode 時に Core 0 が受信した最新テレメトリを反映
+  if (!demoMode && aliveNow) {
+    if (liveCopy.has0x420) {
+      telem.rpm        = liveCopy.rpm;
+      telem.speedKmh   = liveCopy.speedKmh;
+      telem.gear       = liveCopy.gear;
+      telem.waterTempC = liveCopy.waterTempC;
+    }
+    if (liveCopy.has0x422) {
+      telem.lightBits   = liveCopy.lightBits;
+      telem.throttlePct = liveCopy.throttlePct;
+      telem.brakePct    = liveCopy.brakePct;
+    }
+    if (liveCopy.has0x423) {
+      telem.steerDeg     = liveCopy.steerDeg;
+      telem.ambientTempC = liveCopy.ambientTempC;
+      telem.latG         = liveCopy.latG;
+      telem.lonG         = liveCopy.lonG;
+    }
+    if (liveCopy.has0x424) {
+      if (liveCopy.hasBatt) telem.battVolt = liveCopy.battVolt;
+      if (liveCopy.hasFuel) {
+        canHasFuelData   = true;
+        telem.fuelRawPct = liveCopy.fuelRawPct;
+        if (!liveCopy.fuelSnapped) {
+          // CAN受信開始直後の初回値だけ即時表示し、以降は5秒ごとの中央値で更新
+          telem.fuelPct = liveCopy.fuelRawPct;
+          resetFuelMedianFilter(nowMs);
+          fuelMedBuf[fuelMedCount++] = liveCopy.fuelRawPct;
+          portENTER_CRITICAL(&canMux);
+          canLive.fuelSnapped = true;
+          portEXIT_CRITICAL(&canMux);
+        }
+      }
+    }
+  }
+
+  // 1秒ごとの実測Hz集計・ヘッダー更新・シリアル出力・SD自動ログ保存
+  if (nowMs - lastCanDumpMs >= 1000) {
+    lastCanDumpMs = nowMs;
+
+    uint32_t deltaRx    = liveCopy.rxCount    - canLastSecRx;
+    uint32_t delta420Rx = liveCopy.rx420Count - canLastSec420Rx;
+    canLastSecRx    = liveCopy.rxCount;
+    canLastSec420Rx = liveCopy.rx420Count;
+    canTotalHz      = (deltaRx    > 9999) ? 9999 : (uint16_t)deltaRx;
+    can420Hz        = (delta420Rx > 9999) ? 9999 : (uint16_t)delta420Rx;
+
+    portENTER_CRITICAL(&canMux);
+    for (int i = 0; i < MAX_CAN_TRACK_IDS; i++) {
+      if (canSnaps[i].used) {
+        uint32_t dCnt = canSnaps[i].totalCnt - canSnaps[i].prevSecCnt;
+        canSnaps[i].prevSecCnt = canSnaps[i].totalCnt;
+        canSnaps[i].hz = (dCnt > 9999) ? 9999 : (uint16_t)dCnt;
+      }
+    }
+    portEXIT_CRITICAL(&canMux);
+
+    uint16_t showHz = (can420Hz > 0) ? can420Hz : canTotalHz;
+    if (!demoMode && telem.canAlive && showHz != lastShownCanHz && !revFlashOn) {
+      updateHeaderBtnImmediate(false, false, true);
+    }
+
+    if (aliveNow && !demoMode) {
+      // MODE:CAN に切り替えてから 120 秒間、SD /can_log.txt に自動記録
+      if (sdFs && canLogSecWritten < CAN_LOG_MAX_SEC) {
+        appendCanLogToSd(nowMs);
+      }
+
+      twai_status_info_t st = {};
+      if (canStarted) twai_get_status_info(&st);
+      Serial.printf("[CAN] %uHz rx=%lu err=%lu/%lu miss=%lu | RPM=%d SPD=%.1f G=%s W=%.1f THR=%.0f BRK=%.0f STR=%.1f AMB=%.1f BV=%.1f FL=%.0f LB=0x%02X\n",
+                    (unsigned)can420Hz, (unsigned long)liveCopy.rxCount,
+                    (unsigned long)st.rx_error_counter, (unsigned long)st.bus_error_count,
+                    (unsigned long)st.rx_missed_count,
+                    telem.rpm, telem.speedKmh, gearToStr(telem.gear), telem.waterTempC,
+                    telem.throttlePct, telem.brakePct, telem.steerDeg, telem.ambientTempC,
+                    telem.battVolt, telem.fuelPct, telem.lightBits);
+    }
+  }
+}
+
+// =========================================================================
+// DEMO シミュレーション ＆ CAN/DEMO 共通派生データ更新
+// =========================================================================
+static void updateDemoSim(float dt, uint32_t nowMs) {
+  float t = nowMs * 0.001f;
+  float phase = fmodf(t * 0.22f, 1.0f);
+
+  if (phase < 0.72f) {
+    float p = phase / 0.72f;
+    telem.gear        = clampi(1 + (int)(p * 5.0f), 1, 5);
+    float sub         = fmodf(p * 5.0f, 1.0f);
+    telem.rpm         = 3400 + (int)(sub * 4100.0f);
+    telem.speedKmh    = 35.0f + p * 145.0f;
+    telem.throttlePct = 88.0f + 12.0f * sinf(t * 2.5f);
+    telem.brakePct    = 0.0f;
+    telem.lonG        = 0.42f;
+  } else {
+    float p = (phase - 0.72f) / 0.28f;
+    telem.gear        = clampi(5 - (int)(p * 3.0f), 2, 5);
+    telem.rpm         = 6600 - (int)(p * 2600.0f);
+    telem.speedKmh    = 180.0f - p * 120.0f;
+    telem.throttlePct = 0.0f;
+    telem.brakePct    = 85.0f * sinf(p * 3.14159f);
+    telem.lonG        = -0.95f * sinf(p * 3.14159f);
+  }
+
+  telem.steerDeg   = 115.0f * sinf(t * 1.15f);
+  telem.latG       = 1.05f * sinf(t * 1.15f);
+  telem.waterTempC = 86.0f + 3.0f * sinf(t * 0.15f);
+  telem.fuelRawPct = 72.0f;
+  telem.lapTimeSec += dt;
+  if (telem.lapTimeSec >= 74.2f) {
+    telem.lastLapSec = telem.lapTimeSec;
+    if (telem.lapTimeSec < telem.bestLapSec) telem.bestLapSec = telem.lapTimeSec;
+    telem.lapTimeSec = 0.0f;
+    telem.lapCount++;
+  }
+  telem.deltaSec = -0.35f * sinf(t * 0.4f);
+
+  uint16_t demoL = LBIT_LOW_SML;
+  int blink = ((nowMs / 450) % 2);
+  if (blink && sinf(t * 0.5f) > 0.3f)  demoL |= LBIT_TURN_L;
+  if (blink && sinf(t * 0.5f) < -0.3f) demoL |= LBIT_TURN_R;
+  telem.lightBits = demoL;
+}
+
+static void updateDerivedTelemetry(float dt, uint32_t nowMs) {
+  if (sessionTimerRunning) {
+    telem.sessionSec -= dt;
+    if (telem.sessionSec <= 0.0f) {
+      telem.sessionSec    = 0.0f;
+      sessionTimerRunning = false;
+      M5.Speaker.tone(2200, 220);
+    }
+  }
+  float distDeltaM = (telem.speedKmh / 3.6f) * dt;
+  telem.lapDistM  += distDeltaM;
+  if (telem.lapDistM > 2436.0f) telem.lapDistM -= 2436.0f;
+  telem.tripKm    += distDeltaM * 0.001f;
+
+  if (telem.brakePct >= telem.brakePeakPct) {
+    telem.brakePeakPct = telem.brakePct;
+    telem.brakePeakMs  = nowMs;
+  } else if (nowMs - telem.brakePeakMs > 1500) {
+    telem.brakePeakPct = fmaxf(telem.brakePct, telem.brakePeakPct - 60.0f * dt);
+  }
+
+  // 燃料残量：5秒間（100msおきに最大50サンプル）の中央値（メディアン）を算出し、5秒ごとに更新
+  bool fuelSourceValid = demoMode || (telem.canAlive && canHasFuelData);
+  if (fuelSourceValid) {
+    if (fuelMedWindowMs == 0) {
+      resetFuelMedianFilter(nowMs);
+    }
+    if (fuelMedCount == 0 || (nowMs - fuelMedLastSampMs >= FUEL_MED_SAMPLE_MS)) {
+      fuelMedLastSampMs = nowMs;
+      if (fuelMedCount < FUEL_MED_MAX_SAMPLES) {
+        fuelMedBuf[fuelMedCount++] = telem.fuelRawPct;
+      }
+    }
+    if (nowMs - fuelMedWindowMs >= FUEL_MED_WINDOW_MS) {
+      if (fuelMedCount > 0) {
+        telem.fuelPct = computeFuelMedian(fuelMedBuf, fuelMedCount);
+      }
+      fuelMedCount    = 0;
+      fuelMedWindowMs = nowMs;
+    }
+  }
+
+  if (nowMs - lastTrailMs >= 30) {
+    lastTrailMs = nowMs;
+    gTrail[gTrailHead] = { telem.latG, telem.lonG };
+    gTrailHead = (gTrailHead + 1) % G_TRAIL_LEN;
+  }
+}
+
+// =========================================================================
+// BLE NUS 通信（25Hz JSON TX + 4段階ランプ S:<pc>,<rec> RX）
+// =========================================================================
+class BleServerCB : public BLEServerCallbacks {
+  void onConnect(BLEServer* s) override {
+    bleConnected = true;
+    Serial.println("[BLE] Connected");
+  }
+  void onDisconnect(BLEServer* s) override {
+    bleConnected = false;
+    pcConnected  = false;
+    recActive    = false;
+    Serial.println("[BLE] Disconnected -> Advertising");
+    BLEDevice::startAdvertising();
+  }
+};
+
+class BleRxCB : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pChar) override {
+    String val = pChar->getValue();
+    for (size_t i = 0; i < val.length(); i++) {
+      char ch = val[i];
+      if (ch == '\n' || ch == '\r') {
+        if (bleRxBuf.length() > 0) {
+          if (bleRxBuf.startsWith("S:")) {
+            int pc = 0, rec = 0;
+            if (sscanf(bleRxBuf.c_str() + 2, "%d,%d", &pc, &rec) == 2) {
+              pcConnected = (pc != 0);
+              recActive   = (rec != 0);
+            }
+          }
+          bleRxBuf = "";
+        }
+      } else if (bleRxBuf.length() < 64) {
+        bleRxBuf += ch;
+      }
+    }
+  }
+};
+
+static void initBleNus() {
+  BLEDevice::init(BLE_DEV_NAME);
+  BLEDevice::setMTU(247);
+  pBleServer = BLEDevice::createServer();
+  pBleServer->setCallbacks(new BleServerCB());
+
+  BLEService* pSvc = pBleServer->createService(NUS_SVC_UUID);
+  pBleTxChar = pSvc->createCharacteristic(NUS_TX_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+  pBleTxChar->addDescriptor(new BLE2902());
+
+  pBleRxChar = pSvc->createCharacteristic(NUS_RX_UUID,
+                                          BLECharacteristic::PROPERTY_WRITE |
+                                          BLECharacteristic::PROPERTY_WRITE_NR);
+  pBleRxChar->setCallbacks(new BleRxCB());
+
+  pSvc->start();
+  BLEAdvertising* pAdv = BLEDevice::getAdvertising();
+  pAdv->addServiceUUID(NUS_SVC_UUID);
+  pAdv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+  Serial.println("[BLE] NUS Advertising started");
+}
+
+static void pollBleNus(uint32_t nowMs) {
+  if (!bleConnected || !pBleTxChar) return;
+  if (nowMs - lastBleTxMs < 40) return;
+  lastBleTxMs = nowMs;
+
+  // スマホ(incar_transmitter) & PC(pit_telemetry_hud) 統一規格:
+  //   gx = 前後G (lonG), gy = 横G (latG), trk = PC CIRCUIT_DB.short 一致文字列
+  //   CANモード時は未取得のダミーGPS/ラップを送らず、スマホ内蔵GPSのラップ計測を活かす
+  char json[320];
+  int len = 0;
+  if (demoMode) {
+    len = snprintf(json, sizeof(json),
+      "{\"spd\":%.1f,\"rpm\":%d,\"gear\":%d,\"thr\":%.1f,\"brk\":%.1f,"
+      "\"gx\":%.2f,\"gy\":%.2f,\"steer\":%.1f,\"wtemp\":%.1f,\"fuel\":%.1f,"
+      "\"volts\":%.1f,\"amb\":%.1f,\"trk\":\"%s\","
+      "\"lap\":%d,\"distM\":%.1f,\"lapTime\":%.2f,\"lastLap\":%.2f,"
+      "\"lb\":%u,\"wb\":%u}\n",
+      telem.speedKmh, telem.rpm, telem.gear, telem.throttlePct, telem.brakePct,
+      telem.lonG, telem.latG, telem.steerDeg, telem.waterTempC, telem.fuelPct,
+      telem.battVolt, telem.ambientTempC, CIRCUIT_BLE_CODES[circuitIdx],
+      telem.lapCount, telem.lapDistM, telem.lapTimeSec, telem.lastLapSec,
+      telem.lightBits, telem.warnBits);
+  } else {
+    len = snprintf(json, sizeof(json),
+      "{\"spd\":%.1f,\"rpm\":%d,\"gear\":%d,\"thr\":%.1f,\"brk\":%.1f,"
+      "\"gx\":%.2f,\"gy\":%.2f,\"steer\":%.1f,\"wtemp\":%.1f,\"fuel\":%.1f,"
+      "\"volts\":%.1f,\"amb\":%.1f,\"trk\":\"%s\",\"lb\":%u,\"wb\":%u}\n",
+      telem.speedKmh, telem.rpm, telem.gear, telem.throttlePct, telem.brakePct,
+      telem.lonG, telem.latG, telem.steerDeg, telem.waterTempC, telem.fuelPct,
+      telem.battVolt, telem.ambientTempC, CIRCUIT_BLE_CODES[circuitIdx],
+      telem.lightBits, telem.warnBits);
+  }
+
+  const int CHUNK = 180;
+  for (int off = 0; off < len; off += CHUNK) {
+    int n = (len - off > CHUNK) ? CHUNK : (len - off);
+    pBleTxChar->setValue((uint8_t*)(json + off), n);
+    pBleTxChar->notify();
+  }
+}
+
+// =========================================================================
+// シリアル机上テストコマンド（C / G / L / W / T / R / P / D / F / O / B）
+// =========================================================================
+static void processSerialCommand(const String& cmdLine) {
+  String s = cmdLine;
+  s.trim();
+  if (s.length() == 0) return;
+
+  char cmd = toupper(s.charAt(0));
+  if (cmd == 'C') {
+    dumpCanDiagnosticToSerial();
+    return;
+  }
+  if (cmd == 'D') {
+    applyModeToggle();
+    Serial.printf("[TEST] demoMode=%d\n", demoMode ? 1 : 0);
+    return;
+  }
+  if (cmd == 'F') {
+    if (!ppaEnabled) {
+      if (!ppaReady) initPpaDisplayBridge();
+      ppaEnabled = ppaReady;
+    } else {
+      ppaEnabled = false;
+    }
+    Serial.printf("[PPA] ppaEnabled=%d (ppaReady=%d rot270=%d bswap=%d)\n",
+                  ppaEnabled ? 1 : 0, ppaReady ? 1 : 0, ppaRot270 ? 1 : 0, ppaByteSwap ? 1 : 0);
+    renderFullFrame();
+    return;
+  }
+  if (cmd == 'O') {
+    ppaRot270 = !ppaRot270;
+    Serial.printf("[PPA] Rotation angle -> %s\n", ppaRot270 ? "270deg CCW" : "90deg CCW");
+    renderFullFrame();
+    return;
+  }
+  if (cmd == 'B') {
+    ppaByteSwap = !ppaByteSwap;
+    Serial.printf("[PPA] byte_swap -> %d\n", ppaByteSwap ? 1 : 0);
+    renderFullFrame();
+    return;
+  }
+  if (cmd == 'P') {
+    int p = s.substring(1).toInt();
+    if (p >= 1 && p <= 4) {
+      switchPage(p - 1);
+      Serial.printf("[TEST] Page -> P%d\n", p);
+    }
+    return;
+  }
+  if (cmd == 'G') {
+    int g = s.substring(1).toInt();
+    demoMode = false;
+    telem.gear = clampi(g, 0, 7);
+    updateHeaderBtnImmediate(false, false, true);
+    Serial.printf("[TEST] Gear -> %s (%d)\n", gearToStr(telem.gear), telem.gear);
+    return;
+  }
+  if (cmd == 'R') {
+    int r = s.substring(1).toInt();
+    demoMode = false;
+    telem.rpm = clampi(r, 0, 12000);
+    updateHeaderBtnImmediate(false, false, true);
+    Serial.printf("[TEST] RPM -> %d\n", telem.rpm);
+    return;
+  }
+  if (cmd == 'L') {
+    int lb = s.substring(1).toInt();
+    demoMode = false;
+    telem.lightBits = (uint16_t)(lb & 0x1F);
+    updateHeaderBtnImmediate(false, false, true);
+    Serial.printf("[TEST] LIGHT_BITS -> 0x%02X (%u)\n", telem.lightBits, telem.lightBits);
+    return;
+  }
+  if (cmd == 'W') {
+    int wb = s.substring(1).toInt();
+    telem.warnBits = (uint16_t)(wb & 0x7F);
+    Serial.printf("[TEST] WARN_BITS -> 0x%02X (%u)\n", telem.warnBits, telem.warnBits);
+    return;
+  }
+  if (cmd == 'T') {
+    unsigned int w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+    if (sscanf(s.c_str() + 1, "%u %u %u %u", &w0, &w1, &w2, &w3) >= 2) {
+      demoMode = false;
+      telem.lightBits = (uint16_t)(w0 & 0x1F);
+      telem.warnBits  = (uint16_t)(w1 & 0x7F);
+      updateHeaderBtnImmediate(false, false, true);
+      Serial.printf("[TEST] sim L=0x%02X W=0x%02X (%u,%u)\n", telem.lightBits, telem.warnBits, w2, w3);
+    }
+    return;
+  }
+  Serial.println("[TEST] Cmds: C (CAN Diag) | G <0..7> | L <0..31> | W <0..127> | R <rpm> | P <1..4> | D | F (PPA) | O | B");
+}
+
+static void pollSerialTest() {
+  while (Serial.available() > 0) {
+    char ch = (char)Serial.read();
+    if (ch == '\n' || ch == '\r') {
+      if (serialRxBuf.length() > 0) {
+        processSerialCommand(serialRxBuf);
+        serialRxBuf = "";
+      }
+    } else if (serialRxBuf.length() < 64) {
+      serialRxBuf += ch;
+    }
+  }
+}
+
+// =========================================================================
+// SD 自動マウント ＆ 爆速RGB565キャッシュ付き起動画面ロード
+// =========================================================================
+static bool initSdAutoMount() {
+  sdFs        = nullptr;
+  sdMountInfo = "NONE";
+
+  SD_MMC.setPins(SD_PIN_CLK, SD_PIN_CMD, SD_PIN_D0, SD_PIN_D1, SD_PIN_D2, SD_PIN_D3);
+  if (SD_MMC.begin("/sdcard", false, false, SDMMC_FREQ_DEFAULT)) {
+    sdFs        = &SD_MMC;
+    sdMountInfo = "SD_MMC_4BIT";
+    Serial.println("[SD] Mounted: SD_MMC 4-bit");
+    return true;
+  }
+
+  if (SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT)) {
+    sdFs        = &SD_MMC;
+    sdMountInfo = "SD_MMC_1BIT";
+    Serial.println("[SD] Mounted: SD_MMC 1-bit");
+    return true;
+  }
+
+  SPI.begin(SD_PIN_CLK, SD_PIN_D0, SD_PIN_CMD, SD_PIN_D3);
+  if (SD.begin(SD_PIN_D3, SPI, 25000000)) {
+    sdFs        = &SD;
+    sdMountInfo = "SPI_SD";
+    Serial.println("[SD] Mounted: SPI SD");
+    return true;
+  }
+
+  Serial.println("[SD] Mount failed (no card or unsupported)");
+  return false;
+}
+
+static bool parseImageDimensions(const uint8_t* buf, size_t sz, bool isPng, int& outW, int& outH) {
+  outW = 0; outH = 0;
+  if (!buf || sz < 24) return false;
+
+  if (isPng) {
+    static const uint8_t PNG_SIG[8] = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+    if (memcmp(buf, PNG_SIG, 8) != 0) return false;
+    uint32_t w = ((uint32_t)buf[16] << 24) | ((uint32_t)buf[17] << 16) | ((uint32_t)buf[18] << 8) | buf[19];
+    uint32_t h = ((uint32_t)buf[20] << 24) | ((uint32_t)buf[21] << 16) | ((uint32_t)buf[22] << 8) | buf[23];
+    if (w > 0 && w <= 16384 && h > 0 && h <= 16384) {
+      outW = (int)w;
+      outH = (int)h;
+      return true;
+    }
+    return false;
+  }
+
+  if (buf[0] != 0xFF || buf[1] != 0xD8) return false;
+  size_t pos = 2;
+  while (pos + 9 < sz) {
+    if (buf[pos] != 0xFF) { pos++; continue; }
+    while (pos < sz && buf[pos] == 0xFF) pos++;
+    if (pos >= sz) break;
+    uint8_t marker = buf[pos++];
+    if (marker == 0xD9 || marker == 0xDA) break;
+    if (pos + 2 > sz) break;
+    uint16_t segLen = ((uint16_t)buf[pos] << 8) | buf[pos + 1];
+    if (segLen < 2 || pos + segLen > sz) break;
+    if ((marker >= 0xC0 && marker <= 0xC3) || (marker >= 0xC5 && marker <= 0xC7) ||
+        (marker >= 0xC9 && marker <= 0xCB) || (marker >= 0xCD && marker <= 0xCF)) {
+      if (pos + 7 < sz) {
+        outH = ((int)buf[pos + 3] << 8) | buf[pos + 4];
+        outW = ((int)buf[pos + 5] << 8) | buf[pos + 6];
+        return (outW > 0 && outH > 0);
+      }
+    }
+    pos += segLen;
+  }
+  return false;
+}
+
+static bool findSplashSource(String& outPath, bool& outIsPng, size_t& outSize) {
+  outPath  = "";
+  outIsPng = true;
+  outSize  = 0;
+  if (!sdFs) return false;
+
+  const char* paths[] = {
+    "/splash.png", "/logo.png", "/boot.png", "/opening.png", "/38racing.png",
+    "/splash.jpg", "/logo.jpg"
+  };
+  for (int i = 0; i < 7; i++) {
+    if (sdFs->exists(paths[i])) {
+      File f = sdFs->open(paths[i], FILE_READ);
+      if (f) {
+        outPath  = paths[i];
+        outIsPng = (strstr(paths[i], ".png") != nullptr);
+        outSize  = f.size();
+        f.close();
+        return (outSize > 128);
+      }
+    }
+  }
+
+  String foundPng = "", foundJpg = "";
+  size_t szPng = 0, szJpg = 0;
+  File root = sdFs->open("/");
+  if (root && root.isDirectory()) {
+    File entry = root.openNextFile();
+    while (entry) {
+      if (!entry.isDirectory()) {
+        String name = String(entry.name());
+        if (!name.startsWith("/")) name = "/" + name;
+        String base = name.substring(name.lastIndexOf('/') + 1);
+        if (!base.startsWith("._") && !base.startsWith(".")) {
+          String low = base;
+          low.toLowerCase();
+          if (foundPng.length() == 0 && low.endsWith(".png")) {
+            foundPng = name; szPng = entry.size();
+          } else if (foundJpg.length() == 0 && (low.endsWith(".jpg") || low.endsWith(".jpeg"))) {
+            foundJpg = name; szJpg = entry.size();
+          }
+        }
+      }
+      entry.close();
+      if (foundPng.length() > 0) break;
+      entry = root.openNextFile();
+    }
+    root.close();
+  }
+
+  if (foundPng.length() > 0 && szPng > 128) {
+    outPath = foundPng; outIsPng = true; outSize = szPng; return true;
+  }
+  if (foundJpg.length() > 0 && szJpg > 128) {
+    outPath = foundJpg; outIsPng = false; outSize = szJpg; return true;
+  }
+  return false;
+}
+
+static bool tryLoadSplashCache(size_t expectedSrcSize) {
+  if (!sdFs || !sdFs->exists(SPLASH_CACHE_PATH)) return false;
+  void* dst = sprFrame.getBuffer();
+  if (!dst) return false;
+
+  uint32_t t0 = millis();
+  File f = sdFs->open(SPLASH_CACHE_PATH, FILE_READ);
+  if (!f) return false;
+
+  SplashCacheHeader hdr;
+  if (f.read((uint8_t*)&hdr, sizeof(hdr)) != sizeof(hdr)) { f.close(); return false; }
+  if (hdr.magic != SPLASH_CACHE_MAGIC || hdr.srcSize != (uint32_t)expectedSrcSize ||
+      hdr.width != (uint32_t)SCR_W || hdr.height != (uint32_t)SCR_H) {
+    f.close();
+    return false;
+  }
+
+  const size_t totalBytes = (size_t)SCR_W * SCR_H * sizeof(uint16_t);
+  size_t rd = f.read((uint8_t*)dst, totalBytes);
+  f.close();
+  if (rd != totalBytes) return false;
+
+  pushFullFrameFast(sprFrame);
+  Serial.printf("[SD] Splash FAST CACHE hit! loaded+drawn in %lums\n", (unsigned long)(millis() - t0));
+  return true;
+}
+
+static void saveSplashCache(size_t srcSize) {
+  if (!sdFs) return;
+  void* src = sprFrame.getBuffer();
+  if (!src) return;
+
+  uint32_t t0 = millis();
+  File f = sdFs->open(SPLASH_CACHE_PATH, FILE_WRITE);
+  if (!f) return;
+
+  SplashCacheHeader hdr = { SPLASH_CACHE_MAGIC, (uint32_t)srcSize, (uint32_t)SCR_W, (uint32_t)SCR_H };
+  const size_t totalBytes = (size_t)SCR_W * SCR_H * sizeof(uint16_t);
+  size_t w1 = f.write((const uint8_t*)&hdr, sizeof(hdr));
+  size_t w2 = f.write((const uint8_t*)src, totalBytes);
+  f.close();
+  if (w1 == sizeof(hdr) && w2 == totalBytes) {
+    Serial.printf("[SD] Saved Splash FAST CACHE %s in %lums (2nd+ boot will be instant!)\n",
+                  SPLASH_CACHE_PATH, (unsigned long)(millis() - t0));
+  }
+}
+
+static bool drawSplashAutoFromSd() {
+  if (!sdFs) return false;
+
+  String path;
+  bool   isPng   = true;
+  size_t srcSize = 0;
+  if (!findSplashSource(path, isPng, srcSize)) {
+    Serial.println("[SD] No splash PNG/JPG found on SD root");
+    return false;
+  }
+
+  if (tryLoadSplashCache(srcSize)) {
+    return true;
+  }
+
+  File f = sdFs->open(path.c_str(), FILE_READ);
+  if (!f) return false;
+
+  bool ok = false;
+  if (srcSize > 128 && srcSize < 8 * 1024 * 1024) {
+    uint8_t* buf = (uint8_t*)ps_malloc(srcSize);
+    if (buf) {
+      size_t rd = f.read(buf, srcSize);
+      f.close();
+      if (rd == srcSize) {
+        int imgW = 0, imgH = 0;
+        float sc = 1.0f;
+        int dstX = 0, dstY = 0;
+        if (parseImageDimensions(buf, srcSize, isPng, imgW, imgH)) {
+          sc = fminf((float)SCR_W / (float)imgW, (float)SCR_H / (float)imgH);
+          int drawW = (int)roundf((float)imgW * sc);
+          int drawH = (int)roundf((float)imgH * sc);
+          dstX = (SCR_W - drawW) / 2;
+          dstY = (SCR_H - drawH) / 2;
+          Serial.printf("[SD] Optimizing splash %s (%dx%d) -> scale=%.3f pos=(%d,%d)\n",
+                        path.c_str(), imgW, imgH, sc, dstX, dstY);
+        }
+
+        M5.Display.fillScreen(COL_BLACK);
+        M5.Display.setFont(&fonts::FreeSansBoldOblique18pt7b);
+        M5.Display.setTextDatum(DATUM_MC);
+        M5.Display.setTextColor(COL_SLATE_200);
+        M5.Display.drawString("OPTIMIZING BOOT LOGO (1ST BOOT ONLY)...", SCR_W / 2, SCR_H / 2);
+
+        sprFrame.fillScreen(COL_BLACK);
+        ok = isPng ? sprFrame.drawPng(buf, (uint32_t)srcSize, dstX, dstY, SCR_W, SCR_H, 0, 0, sc, sc, DATUM_TL)
+                   : sprFrame.drawJpg(buf, (uint32_t)srcSize, dstX, dstY, SCR_W, SCR_H, 0, 0, sc, sc, DATUM_TL);
+        if (ok) {
+          pushFullFrameFast(sprFrame);
+          saveSplashCache(srcSize);
+        }
+      }
+      free(buf);
+      if (ok) return true;
+    } else {
+      f.close();
+    }
+  } else {
+    f.close();
+  }
+
+  M5.Display.fillScreen(COL_BLACK);
+  ok = isPng ? M5.Display.drawPngFile(*sdFs, path.c_str(), 0, 0)
+             : M5.Display.drawJpgFile(*sdFs, path.c_str(), 0, 0);
   return ok;
 }
 
+static void drawFallbackSplash(const char* subText) {
+  M5.Display.fillScreen(COL_BLACK);
+  M5.Display.setFont(&fonts::FreeSansBoldOblique24pt7b);
+  M5.Display.setTextSize(2.0f, 2.0f);
+  M5.Display.setTextDatum(DATUM_MC);
+  M5.Display.setTextColor(COL_RED_BRIGHT);
+  M5.Display.drawString("38RACING", SCR_W / 2, SCR_H / 2 - 40);
+  M5.Display.setTextSize(0.8f, 0.8f);
+  M5.Display.setTextColor(COL_SLATE_200);
+  M5.Display.drawString(subText, SCR_W / 2, SCR_H / 2 + 46);
+  M5.Display.setTextSize(1.0f, 1.0f);
+}
+
+// =========================================================================
+// setup() / loop()
+// =========================================================================
 void setup() {
+  uint32_t bootT0 = millis();
   auto cfg = M5.config();
-  cfg.output_power = true;
   M5.begin(cfg);
   Serial.begin(115200);
+  delay(80);
+  esp_reset_reason_t rstReason = esp_reset_reason();
+  Serial.printf("[BOOT] Step1: start (reset_reason=%d, stackFree=%u)\n",
+                (int)rstReason, (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
+
+  M5.Speaker.begin();
+  M5.Speaker.setVolume(128);
 
   loadSettings();
-  M5.Display.setRotation(3); // 1280x720 横向き
-  uint8_t targetBrt = (uint8_t)((brightnessPct * 255) / 100);
-  // 起動スプラッシュが上から走査描画されるのを見せないよう、最初はバックライトを消灯しておく
-  M5.Display.setBrightness(0);
+  if (rstReason == ESP_RST_PANIC) {
+    Serial.println("[BOOT] Panic reset detected -> safe fallback to P1");
+    currentPage = 0;
+  }
+  M5.Display.setRotation(3);
+  M5.Display.setBrightness(BRT_PWM[brtIdx]);
+  applyColorPalette(brtIdx == 0);
   M5.Display.fillScreen(COL_BLACK);
-  Serial.printf("[BOOT] Display=%dx%d, PSRAM=%u bytes (free=%u)\n",
-                M5.Display.width(), M5.Display.height(),
-                (unsigned)ESP.getPsramSize(), (unsigned)ESP.getFreePsram());
 
-  // SD_MMC 初期化 ＆ 起動スプラッシュ(消灯状態で描画完了後にふわっとフェードイン) ＆ VLWフォント読込
-  uint32_t splashStartMs = 0;
-  SD_MMC.setPins(TAB5_SD_CLK, TAB5_SD_CMD, TAB5_SD_D0, TAB5_SD_D1, TAB5_SD_D2, TAB5_SD_D3);
-  if (SD_MMC.begin("/sdcard", false)) {
-    sdMounted = true;
-
-    // 暗転状態で画像全体を描き終えてから、バックライトを滑らかに上げて全体がふわっと浮かび上がる演出
-    if (drawSplashImageFromSd("/38.jpg", false) || drawSplashImageFromSd("/38.png", true)) {
-      const int steps = 28;
-      for (int s = 1; s <= steps; s++) {
-        float t = (float)s / (float)steps;
-        float e = t * t * (3.0f - 2.0f * t); // smoothstep イージング
-        M5.Display.setBrightness((uint8_t)(targetBrt * e + 0.5f));
-        delay(14);
-      }
-      M5.Display.setBrightness(targetBrt);
-      splashStartMs = millis();
-    } else {
-      M5.Display.setBrightness(targetBrt);
-    }
-
-    autoLoadVlwFonts();
-    Serial.printf("[SD] Mounted. VLW loaded=%d/%d/%d/%d\n", hasVlwNumBig, hasVlwNumMed, hasVlwNumSm, hasVlwUi);
-  } else {
-    M5.Display.setBrightness(targetBrt);
-    Serial.println("[SD] Mount failed (using built-in fonts).");
-  }
-
-  // CAN (TWAI 1Mbps) 初期化
-  twai_general_config_t g_cfg = TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_PIN, CAN_RX_PIN, TWAI_MODE_NORMAL);
-  twai_timing_config_t  t_cfg = TWAI_TIMING_CONFIG_1MBITS();
-  twai_filter_config_t  f_cfg = TWAI_FILTER_CONFIG_ACCEPT_ALL();
-  if (twai_driver_install(&g_cfg, &t_cfg, &f_cfg) == ESP_OK && twai_start() == ESP_OK) {
-    canOk = true;
-    Serial.println("[CAN] TWAI 1Mbps started.");
-  }
-
-  // PSRAM スプライト確保 (16bit RGB565)
   sprFrame.setColorDepth(16);
   sprFrame.setPsram(true);
-  bool okFrame = (sprFrame.createSprite(1280, 720) != nullptr);
+  sprFrame.createSprite(SCR_W, SCR_H);
 
-  sprCarbonBg.setColorDepth(16);
-  sprCarbonBg.setPsram(true);
-  bool okCarbon = (sprCarbonBg.createSprite(1280, 720) != nullptr);
+#if PPA_DEFAULT_ON
+  initPpaDisplayBridge();
+  ppaEnabled = ppaReady;
+#endif
 
-  sprTachoBg.setColorDepth(16);
-  sprTachoBg.setPsram(true);
-  bool okTacho = (sprTachoBg.createSprite(620, 620) != nullptr);
+  Serial.println("[BOOT] Step2: SD & Splash & Fonts");
+  uint32_t splashShownMs = millis();
+  if (initSdAutoMount()) {
+    if (!drawSplashAutoFromSd()) {
+      drawFallbackSplash("38RACING TELEMETRY DASH");
+    }
+    splashShownMs = millis();
+    loadPinpointVlwFonts();
+  } else {
+    drawFallbackSplash("38RACING TELEMETRY DASH");
+    splashShownMs = millis();
+  }
 
-  sprLedBar.setColorDepth(16);
-  sprLedBar.setPsram(true);
-  bool okLed = (sprLedBar.createSprite(1280, 42) != nullptr);
-
-  sprWidget.setColorDepth(16);
-  sprWidget.setPsram(true);
-  bool okWidget = (sprWidget.createSprite(620, 620) != nullptr);
+  Serial.println("[BOOT] Step3: Sprites & CAN (Core 0)");
+  sprLedBar.setColorDepth(16);  sprLedBar.setPsram(true);  sprLedBar.createSprite(SCR_W, 40);
+  sprIndBar.setColorDepth(16);  sprIndBar.setPsram(true);  sprIndBar.createSprite(SCR_W, P2_IND_H);
+  sprWidget.setColorDepth(16);  sprWidget.setPsram(true);  sprWidget.createSprite(520, 440);
+  blitPackBuf = (uint16_t*)ps_malloc((size_t)SCR_W * SCR_H * sizeof(uint16_t));
 
   bool okCache = true;
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < NUM_PAGES; i++) {
     sprPageCache[i].setColorDepth(16);
     sprPageCache[i].setPsram(true);
-    if (sprPageCache[i].createSprite(1280, 720) == nullptr) okCache = false;
+    okCache &= (sprPageCache[i].createSprite(SCR_W, SCR_H) != nullptr);
   }
 
-  Serial.printf("[SPRITE] frame=%d carbon=%d tacho=%d led=%d widget=%d cache4=%d freePsram=%u\n",
-                okFrame, okCarbon, okTacho, okLed, okWidget, okCache, (unsigned)ESP.getFreePsram());
+  initCanBus();
 
-  if (!okFrame || !okCarbon || !okTacho || !okLed || !okWidget || !okCache) {
-    M5.Display.println("Check Arduino IDE -> Tools -> PSRAM: Enabled");
-    while (true) { delay(1000); }
-  }
+  uint32_t splashElapsed = millis() - splashShownMs;
+  if (splashElapsed < 650) delay(650 - splashElapsed);
 
-  Serial.println("[INIT] Rebuilding caches...");
-  rebuildCarbonCache();
-  rebuildTachoCache();
-  // 起動時に4ページすべてをPSRAMキャッシュへ事前構築（ページ切替の待ち時間0ms化）
-  for (int p = 0; p < 4; p++) {
-    Serial.printf("[INIT] Caching P%d...\n", p + 1);
-    renderPageToCanvas(sprPageCache[p], p, false);
-    pageCacheDirty[p] = false;
-  }
+  renderFullFrame();
+  Serial.printf("[BOOT] Step4: First Frame Shown in %ums | sd=%s fonts=%d ppa=%d cache=%d\n",
+                (unsigned)(millis() - bootT0), sdMountInfo.c_str(),
+                vlwFontCount, ppaEnabled ? 1 : 0, okCache);
 
-  // 起動スプラッシュを最低1.0秒間見せてからダッシュボードを表示
-  if (splashStartMs > 0) {
-    uint32_t shown = millis() - splashStartMs;
-    if (shown < 1000) delay(1000 - shown);
-  }
+  initBleNus();
+  Serial.printf("[BOOT] Step5: Full Ready in %ums | freeHeap=%u freePsram=%u stackMinFree=%u\n",
+                (unsigned)(millis() - bootT0),
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(),
+                (unsigned)(uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t)));
 
-  Serial.println("[INIT] Ready! Entering loop.");
-  beepClick(1046, 80);
+  lastLoopMs   = millis();
+  lastRenderMs = lastLoopMs;
 }
 
 void loop() {
-  static uint32_t lastMs = millis();
-  static uint32_t hbMs = 0;
-  static uint32_t frameCnt = 0;
-  uint32_t now = millis();
-  float dt = clampf((now - lastMs) / 1000.0f, 0.001f, 0.1f);
-  lastMs = now;
+  M5.update();
+  uint32_t nowMs = millis();
+  float dt = (nowMs - lastLoopMs) * 0.001f;
+  if (dt < 0.0f || dt > 0.25f) dt = 0.016f;
+  lastLoopMs = nowMs;
 
   pollTouch();
-  pollCanBus();
-  if (isDemoMode) {
-    updateDemoSim(dt);
+  pollSerialTest();
+  pollCanBus(nowMs);
+  if (demoMode) updateDemoSim(dt, nowMs);
+  updateDerivedTelemetry(dt, nowMs);
+  pollBleNus(nowMs);
+  processDeferredTasks(nowMs);
+
+  // レブリミット案A：スリム赤枠(14px)＋LED帯＋中央バナー(1発転送)＋最新画面復元
+  bool isRev = (telem.rpm >= shiftLimitRpm);
+  if (isRev) {
+    uint32_t intervalMs = (ppaReady && ppaEnabled)
+                            ? REV_FLASH_PPA_MS
+                            : (revFlashOn ? REV_FLASH_SOFT_ON : REV_FLASH_SOFT_OF);
+    if (!revFlashActive) {
+      revFlashActive = true;
+      revFlashOn     = true;
+      drawRevBorderAndBannerOn();
+      lastRevToggleMs = millis();
+    } else if (nowMs - lastRevToggleMs >= intervalMs) {
+      revFlashOn = !revFlashOn;
+      if (revFlashOn) {
+        drawRevBorderAndBannerOn();
+      } else {
+        restoreRevBorderAndBannerOff(true);
+      }
+      lastRevToggleMs = millis();
+    }
+    if (revFlashOn) return;
+  } else if (revFlashActive) {
+    revFlashActive = false;
+    revFlashOn     = false;
+    restoreRevBorderAndBannerOff(true);
   }
 
-  // アニメ中は即描画、通常時は最大30fps(33ms間隔)に抑えてタッチ応答を最優先化
-  if (isTransitioning || staticDirty || (now - lastRenderMs) >= 33) {
-    lastRenderMs = now;
-    renderFullFrame();
-    frameCnt++;
-  } else {
-    delay(2);
-  }
-
-  if (now - hbMs >= 1000) {
-    Serial.printf("[LOOP] fps=%u page=%d rpm=%d demo=%d touch=%d\n",
-                  (unsigned)frameCnt, currentPage, telem.rpm, (int)isDemoMode, (int)M5.Touch.getCount());
-    frameCnt = 0;
-    hbMs = now;
+  // 通常フレーム部分更新（最大60Hz目標）
+  if (nowMs - lastRenderMs >= 16) {
+    lastRenderMs = nowMs;
+    renderPartialWidgets(false, nowMs);
   }
 }
