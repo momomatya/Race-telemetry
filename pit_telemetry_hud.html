@@ -1465,7 +1465,6 @@
       mediaRecorder.onstop = async () => {
         const ext = (mediaRecorder.mimeType && mediaRecorder.mimeType.includes('mp4')) ? 'mp4' : 'webm';
         const videoBlob = new Blob(recordedChunks, { type: mediaRecorder.mimeType || 'video/mp4' });
-        const videoUrl = URL.createObjectURL(videoBlob);
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
         const suffix = lastRecWasBurned ? 'HUD_BURNED' : 'RAW';
 
@@ -1481,7 +1480,13 @@
         const csvBlob = new Blob([csvHeader + csvRows], { type: 'text/csv' });
         await saveBlobToTarget(csvBlob, `ND27_${courseConfig.short}_LOG_${stamp}.csv`);
 
-        enterReviewModeWithUrl(videoUrl, lastRecWasBurned);
+        // 録画終了後はREVIEWへ自動遷移せず、LIVE表示を維持する
+        if (!isRecording) {
+          document.getElementById('recTimerBadge').textContent = '✅ SAVED (LIVE)';
+          setTimeout(() => {
+            if (!isRecording) document.getElementById('recTimerBadge').textContent = '1080p READY';
+          }, 3000);
+        }
       };
 
       mediaRecorder.start(200);
