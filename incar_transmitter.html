@@ -57,7 +57,7 @@
       </div>
       <div>
         <div class="text-[10px] text-slate-400">LAP</div>
-        <div id="valLap" class="text-lg font-extrabold text-amber-400 mono">L1</div>
+        <div id="valLap" class="text-lg font-extrabold text-amber-400 mono">--</div>
       </div>
       <div>
         <div class="text-[10px] text-slate-400">DIST (m)</div>
@@ -122,8 +122,8 @@
       honjo:     { name: 'HONJO',     lat: 36.20390, lon: 139.13170, radiusM: 22, minLapSec: 36, lengthM: 1112 }
     };
 
-    // Tab5 数値コース番号(0..3)→文字列コード変換マップ
-    const TAB5_TRK_INDEX_MAP = ['SODEGAURA', 'TC2000', 'FSW', 'NIKKO'];
+    // Tab5 数値コース番号(0..4)→文字列コード変換マップ
+    const TAB5_TRK_INDEX_MAP = ['SODEGAURA', 'TC2000', 'FSW', 'NIKKO', 'TEST'];
 
     let localStream = null;
     let videoDevices = [];
@@ -219,7 +219,9 @@
     let latestTelemetry = {
       spd: 0, rpm: 0, gear: 0, thr: 0, brk: 0, gx: 0, gy: 0, steer: 0,
       wtemp: 85, fuel: 0, volts: 14.2, amb: 18, lb: 0, wb: 0,
-      trk: undefined, lap: 1, distM: 0, lapTime: 0, lastLap: 0,
+      trk: undefined, lap: 0, distM: 0, lapTime: 0, lastLap: 0,
+      bestLap: undefined, delta: undefined,
+      s1: undefined, s2: undefined, s3: undefined, optLap: undefined,
       lat: undefined, lon: undefined
     };
 
@@ -315,7 +317,9 @@
           phoneGpsState.lapTime = (nowMs - phoneGpsState.lapStartMs) / 1000;
 
           const gpsBadge = document.getElementById('gpsBadge');
-          gpsBadge.textContent = hasSoloTimingStream ? 'GPS: SOLO2 25Hz' : `GPS: ${targetLine.name}`;
+          gpsBadge.textContent = hasSoloTimingStream
+            ? (latestTelemetry.trk === 'TEST' ? 'SOLO2: TEST' : 'GPS: SOLO2')
+            : `GPS: ${targetLine.name}`;
           gpsBadge.className = 'px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/40 font-bold';
         },
         () => {},
@@ -467,7 +471,7 @@
       }
     }
 
-    // Tab5 BLE JSON 受信＆スマホGPS補完（volts / amb / lb / wb / trk 完全リレー対応）
+    // Tab5 BLE JSON 受信＆スマホGPS補完（volts / amb / lb / wb / trk / セクタ・Δ 完全リレー対応）
     function onBleDataReceived(e) {
       const chunk = new TextDecoder().decode(e.target.value);
       bleRxBuffer += chunk;
@@ -477,8 +481,20 @@
         if (!line.trim()) continue;
         try {
           const d = JSON.parse(line);
-          const hasTiming = (typeof d.distM === 'number' && typeof d.lapTime === 'number');
+          const trkCode = normalizeTrkCode(d.trk);
+          const hasTiming = (typeof d.lap === 'number' && d.lap > 0) ||
+                            (typeof d.distM === 'number' && typeof d.lapTime === 'number');
           hasSoloTimingStream = hasTiming;
+
+          // Soloタイミング受信中はGPS更新を待たず即座にバッジを切り替え
+          if (hasTiming) {
+            const gpsBadge = document.getElementById('gpsBadge');
+            gpsBadge.textContent = trkCode === 'TEST' ? 'SOLO2: TEST' : 'GPS: SOLO2';
+            gpsBadge.className = 'px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/40 font-bold';
+          }
+
+          // TESTコース選択時は、計測開始前にスマホGPSが別サーキット距離を混ぜないようにする
+          const usePhoneFallback = phoneGpsState.active && trkCode !== 'TEST';
 
           latestTelemetry = {
             spd:     d.spd   ?? 0,
@@ -495,11 +511,17 @@
             amb:     (typeof d.amb   === 'number') ? d.amb   : latestTelemetry.amb,
             lb:      (typeof d.lb    === 'number') ? d.lb    : 0,
             wb:      (typeof d.wb    === 'number') ? d.wb    : 0,
-            trk:     normalizeTrkCode(d.trk),
-            lap:     (typeof d.lap     === 'number') ? d.lap     : (phoneGpsState.active ? phoneGpsState.lap     : undefined),
-            distM:   (typeof d.distM   === 'number') ? d.distM   : (phoneGpsState.active ? phoneGpsState.distM   : undefined),
-            lapTime: (typeof d.lapTime === 'number') ? d.lapTime : (phoneGpsState.active ? phoneGpsState.lapTime : undefined),
-            lastLap: (typeof d.lastLap === 'number') ? d.lastLap : (phoneGpsState.active ? phoneGpsState.lastLap : undefined),
+            trk:     trkCode,
+            lap:     (typeof d.lap     === 'number') ? d.lap     : (usePhoneFallback ? phoneGpsState.lap     : 0),
+            distM:   (typeof d.distM   === 'number') ? d.distM   : (usePhoneFallback ? phoneGpsState.distM   : 0),
+            lapTime: (typeof d.lapTime === 'number') ? d.lapTime : (usePhoneFallback ? phoneGpsState.lapTime : 0),
+            lastLap: (typeof d.lastLap === 'number') ? d.lastLap : (usePhoneFallback ? phoneGpsState.lastLap : 0),
+            bestLap: (typeof d.bestLap === 'number') ? d.bestLap : undefined,
+            delta:   (typeof d.delta   === 'number') ? d.delta   : undefined,
+            s1:      (typeof d.s1      === 'number') ? d.s1      : undefined,
+            s2:      (typeof d.s2      === 'number') ? d.s2      : undefined,
+            s3:      (typeof d.s3      === 'number') ? d.s3      : undefined,
+            optLap:  (typeof d.optLap  === 'number') ? d.optLap  : undefined,
             lat:     (typeof d.lat === 'number' && Math.abs(d.lat) > 20) ? d.lat : phoneGpsState.lat,
             lon:     (typeof d.lon === 'number' && Math.abs(d.lon) > 20) ? d.lon : phoneGpsState.lon
           };
@@ -853,7 +875,7 @@
       document.getElementById('valRpm').textContent = Math.round(latestTelemetry.rpm);
       document.getElementById('valThr').textContent = Math.round(latestTelemetry.thr);
       document.getElementById('valBrk').textContent = Math.round(latestTelemetry.brk);
-      document.getElementById('valLap').textContent = latestTelemetry.lap ? `L${latestTelemetry.lap}` : 'L1';
+      document.getElementById('valLap').textContent = (latestTelemetry.lap && latestTelemetry.lap > 0) ? `L${latestTelemetry.lap}` : '--';
       document.getElementById('valDist').textContent = latestTelemetry.distM !== undefined ? `${Math.round(latestTelemetry.distM)}m` : '0m';
 
       const payload = {
