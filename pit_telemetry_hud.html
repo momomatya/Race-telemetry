@@ -208,18 +208,18 @@
            class="absolute pointer-events-auto gt-panel rounded-sm p-1.5 flex flex-col justify-between"
            style="top: 14px; left: 204px; width: 115px; height: 96px; --ui-scale: 1;">
         <div class="hud-handle space-y-[2px] text-[calc(0.58rem*var(--ui-scale))] mono font-bold leading-tight">
-          <div class="grid grid-cols-12 items-center">
-            <span class="col-span-2 text-slate-400 text-center bg-slate-800/80 rounded-sm text-[calc(0.5rem*var(--ui-scale))]">3</span>
+          <div id="rowS3" class="grid grid-cols-12 items-center rounded-sm transition-colors duration-150">
+            <span id="secNumS3" class="col-span-2 text-slate-400 text-center bg-slate-800/80 rounded-sm text-[calc(0.5rem*var(--ui-scale))]">3</span>
             <span id="timeS3" class="col-span-6 text-right pr-1.5 text-slate-100">--'--.---</span>
             <span id="badgeS3" class="col-span-4 text-center bg-slate-700/80 text-slate-300 rounded-sm py-[1px] text-[calc(0.5rem*var(--ui-scale))]">LIVE</span>
           </div>
-          <div class="grid grid-cols-12 items-center">
-            <span class="col-span-2 text-slate-400 text-center bg-slate-800/80 rounded-sm text-[calc(0.5rem*var(--ui-scale))]">2</span>
+          <div id="rowS2" class="grid grid-cols-12 items-center rounded-sm transition-colors duration-150">
+            <span id="secNumS2" class="col-span-2 text-slate-400 text-center bg-slate-800/80 rounded-sm text-[calc(0.5rem*var(--ui-scale))]">2</span>
             <span id="timeS2" class="col-span-6 text-right pr-1.5 text-slate-100">--'--.---</span>
             <span id="badgeS2" class="col-span-4 text-center bg-slate-700/80 text-slate-300 rounded-sm py-[1px] text-[calc(0.5rem*var(--ui-scale))]">LIVE</span>
           </div>
-          <div class="grid grid-cols-12 items-center">
-            <span class="col-span-2 text-slate-200 text-center bg-slate-700 rounded-sm text-[calc(0.5rem*var(--ui-scale))]">1</span>
+          <div id="rowS1" class="grid grid-cols-12 items-center rounded-sm transition-colors duration-150">
+            <span id="secNumS1" class="col-span-2 text-slate-200 text-center bg-slate-700 rounded-sm text-[calc(0.5rem*var(--ui-scale))]">1</span>
             <span id="timeS1" class="col-span-6 text-right pr-1.5 text-white font-extrabold">--'--.---</span>
             <span id="badgeS1" class="col-span-4 text-center bg-slate-700/80 text-slate-300 rounded-sm py-[1px] text-[calc(0.5rem*var(--ui-scale))]">LIVE</span>
           </div>
@@ -247,8 +247,8 @@
            class="absolute pointer-events-auto gt-panel rounded-sm px-2.5 py-1 flex items-center justify-between"
            style="top: 14px; left: 50%; transform: translateX(-50%); width: 145px; height: 32px; --ui-scale: 1;">
         <div class="hud-handle leading-none">
-          <div id="hudLapNum" class="text-[calc(0.44rem*var(--ui-scale))] font-extrabold text-amber-400">LAP 01</div>
-          <div id="hudCurrentSector" class="text-[calc(0.45rem*var(--ui-scale))] font-extrabold text-cyan-400">SECTOR 1</div>
+          <div id="hudLapNum" class="text-[calc(0.44rem*var(--ui-scale))] font-extrabold text-amber-400">LAP --</div>
+          <div id="hudCurrentSector" class="text-[calc(0.45rem*var(--ui-scale))] font-extrabold text-cyan-400">WAIT</div>
         </div>
         <div id="hudLapTime" class="text-[calc(1.05rem*var(--ui-scale))] font-black mono text-white leading-none tracking-tight">0'00.000</div>
         <span id="hudLiveDeltaBadge" class="px-1 py-[1px] rounded-sm bg-cyan-950 text-cyan-300 mono text-[calc(0.45rem*var(--ui-scale))] font-bold border border-cyan-500/40">LIVE</span>
@@ -542,6 +542,7 @@
         <option value="tsukuba">筑波サーキット TC2000 (2,045m)</option>
         <option value="mobara">茂原ツインサーキット 東 (1,170m)</option>
         <option value="honjo">本庄サーキット (1,112m)</option>
+        <option value="test">テストコース (TEST - 390m / AUTO)</option>
       </select>
 
       <div class="pt-1.5 border-t border-white/10 space-y-1.5">
@@ -710,6 +711,16 @@
           [0.16, 0.28], [0.82, 0.26], [0.88, 0.50], [0.64, 0.58],
           [0.78, 0.78], [0.28, 0.80], [0.14, 0.56], [0.16, 0.28]
         ]
+      },
+      test: {
+        name: 'テストコース (AUTO)',
+        short: 'TEST',
+        lat: null, lon: null,
+        length: 390, s1End: 130, s2End: 260,
+        refS1: null, refS2: null, refS3: null,
+        track: [
+          [0.20, 0.25], [0.80, 0.25], [0.80, 0.75], [0.20, 0.75], [0.20, 0.25]
+        ]
       }
     };
 
@@ -727,10 +738,10 @@
       return normalHex;
     }
 
-    // Tab5 のコース識別子（数値 0..3 / 文字列 FUJI, FSW, TSUKUBA, TC2000 等）を CIRCUIT_DB キーへ変換
+    // Tab5 のコース識別子（数値 0..4 / 文字列 FUJI, FSW, TSUKUBA, TC2000, TEST 等）を CIRCUIT_DB キーへ変換
     function resolveCourseKeyFromTrk(rawTrk) {
       if (rawTrk === undefined || rawTrk === null) return null;
-      const idxMap = ['sodegaura', 'tsukuba', 'fsw', 'nikko'];
+      const idxMap = ['sodegaura', 'tsukuba', 'fsw', 'nikko', 'test'];
       if (typeof rawTrk === 'number' && rawTrk >= 0 && rawTrk < idxMap.length) {
         return idxMap[rawTrk];
       }
@@ -740,6 +751,7 @@
       if (s === 'TSUKUBA' || s === 'TC2000') return 'tsukuba';
       if (s === 'SODEGAURA') return 'sodegaura';
       if (s === 'NIKKO') return 'nikko';
+      if (s === 'TEST') return 'test';
       const found = Object.entries(CIRCUIT_DB).find(([k, c]) => c.short === s || k.toUpperCase() === s);
       return found ? found[0] : null;
     }
@@ -756,6 +768,8 @@
 
     let refBestData = {
       sourceName: 'FSW DEFAULT',
+      isUserLog: false,
+      hasLiveRef: false,
       totalTime: 114.596,
       s1: 24.810,
       s2: 43.120,
@@ -771,7 +785,7 @@
     };
 
     let lapState = {
-      currentLapNum: 1,
+      currentLapNum: 0,
       lapDistM: 0,
       lapElapsedSec: 0,
       currentSector: 1,
@@ -782,8 +796,67 @@
       lastLapTime: null,
       s1DoneThisLap: false,
       s2DoneThisLap: false,
+      curLapDistTable: [{ distM: 0, timeSec: 0 }],
+      lastProfileBin: 0,
       lastFrameMs: performance.now()
     };
+
+    // セクタ切替フラッシュ＆ハイライト管理 (0=S1, 1=S2, 2=S3)
+    const sectorUiState = {
+      updateMs: [0, 0, 0],
+      updateType: [0, 0, 0] // -1=ベスト更新(緑), 1=遅れ(赤), 0=初回(シアン)
+    };
+
+    function getSectorVisualState(idx, nowMs) {
+      if (idx < 0 || idx > 2) return 0;
+      if (sectorUiState.updateMs[idx] > 0) {
+        const el = nowMs - sectorUiState.updateMs[idx];
+        if (el < 600)  return 3; // 確定フラッシュ (0〜0.6s)
+        if (el < 4000) return 2; // 確定ハイライト (0.6〜4.0s)
+      }
+      if (lapState.currentLapNum > 0 && lapState.currentSector === (idx + 1)) {
+        return 1; // 現在走行中（黄色文字）
+      }
+      return 0;
+    }
+
+    function updateSectorBoardHighlights(nowMs) {
+      const rowIds  = ['rowS1', 'rowS2', 'rowS3'];
+      const numIds  = ['secNumS1', 'secNumS2', 'secNumS3'];
+      const timeIds = ['timeS1', 'timeS2', 'timeS3'];
+
+      for (let i = 0; i < 3; i++) {
+        const rowEl  = document.getElementById(rowIds[i]);
+        const numEl  = document.getElementById(numIds[i]);
+        const timeEl = document.getElementById(timeIds[i]);
+        if (!rowEl || !numEl || !timeEl) continue;
+
+        const vs = getSectorVisualState(i, nowMs);
+        const uType = sectorUiState.updateType[i];
+
+        if (vs === 3) {
+          // 確定直後フラッシュ
+          rowEl.style.backgroundColor = uType < 0 ? 'rgba(16, 185, 129, 0.85)' : (uType > 0 ? 'rgba(225, 29, 72, 0.85)' : 'rgba(6, 182, 212, 0.85)');
+          numEl.style.color = '#ffffff';
+          timeEl.style.color = '#ffffff';
+        } else if (vs === 2) {
+          // 確定後ハイライト維持
+          rowEl.style.backgroundColor = uType < 0 ? 'rgba(16, 185, 129, 0.22)' : (uType > 0 ? 'rgba(225, 29, 72, 0.22)' : 'rgba(6, 182, 212, 0.22)');
+          numEl.style.color = uType < 0 ? '#34d399' : (uType > 0 ? '#fb7185' : '#22d3ee');
+          timeEl.style.color = uType < 0 ? '#34d399' : (uType > 0 ? '#fda4af' : '#67e8f9');
+        } else if (vs === 1) {
+          // 走行中セクタ（黄色文字）
+          rowEl.style.backgroundColor = 'rgba(250, 204, 21, 0.10)';
+          numEl.style.color = '#facc15';
+          timeEl.style.color = '#facc15';
+        } else {
+          // 通常
+          rowEl.style.backgroundColor = 'transparent';
+          numEl.style.color = '';
+          timeEl.style.color = '';
+        }
+      }
+    }
 
     let saveDirHandle = null;
 
@@ -835,7 +908,7 @@
     }
 
     function updateDeltaBadge(el, deltaSec) {
-      if (deltaSec === null || isNaN(deltaSec)) {
+      if (deltaSec === null || deltaSec === undefined || isNaN(deltaSec)) {
         el.textContent = 'LIVE';
         el.className = 'col-span-4 text-center bg-slate-700/80 text-slate-300 rounded-sm py-[1px] text-[calc(0.5rem*var(--ui-scale))]';
         return;
@@ -850,28 +923,48 @@
     }
 
     function buildDefaultRefTable(c) {
-      refBestData.s1 = c.refS1;
-      refBestData.s2 = c.refS2;
-      refBestData.s3 = c.refS3;
-      refBestData.totalTime = c.refS1 + c.refS2 + c.refS3;
-      refBestData.distTimeTable = [
-        { distM: 0, timeSec: 0 },
-        { distM: courseConfig.s1End, timeSec: c.refS1 },
-        { distM: courseConfig.s2End, timeSec: c.refS1 + c.refS2 },
-        { distM: courseConfig.length, timeSec: refBestData.totalTime }
-      ];
-      sessionBestSectors = {
-        s1: c.refS1,
-        s2: c.refS2,
-        s3: c.refS3,
-        bestLap: refBestData.totalTime
-      };
+      refBestData.isUserLog = false;
+      refBestData.hasLiveRef = false;
+      if (c.refS1 !== null && c.refS2 !== null && c.refS3 !== null) {
+        refBestData.sourceName = `${c.short} DEFAULT`;
+        refBestData.s1 = c.refS1;
+        refBestData.s2 = c.refS2;
+        refBestData.s3 = c.refS3;
+        refBestData.totalTime = c.refS1 + c.refS2 + c.refS3;
+        refBestData.distTimeTable = [
+          { distM: 0, timeSec: 0 },
+          { distM: courseConfig.s1End, timeSec: c.refS1 },
+          { distM: courseConfig.s2End, timeSec: c.refS1 + c.refS2 },
+          { distM: courseConfig.length, timeSec: refBestData.totalTime }
+        ];
+        sessionBestSectors = {
+          s1: c.refS1,
+          s2: c.refS2,
+          s3: c.refS3,
+          bestLap: refBestData.totalTime
+        };
+        document.getElementById('labelBestSource').textContent = 'REF';
+        document.getElementById('refLogStatus').textContent =
+          `現在の基準: ${c.short} デフォルト基準 (BEST ${formatLapTime(refBestData.totalTime)})`;
+      } else {
+        // TESTコースなどデフォルト基準なし：1周目完走タイムを自動学習して基準にする
+        refBestData.sourceName = 'AUTO LEARN';
+        refBestData.s1 = null;
+        refBestData.s2 = null;
+        refBestData.s3 = null;
+        refBestData.totalTime = null;
+        refBestData.distTimeTable = [];
+        sessionBestSectors = { s1: null, s2: null, s3: null, bestLap: null };
+        document.getElementById('labelBestSource').textContent = 'AUTO';
+        document.getElementById('refLogStatus').textContent =
+          '現在の基準: TESTコース（1周目完走で自動学習）';
+      }
       refreshTimingBoardStatic();
     }
 
     function getRefTimeAtDistance(distM) {
       const tbl = refBestData.distTimeTable;
-      if (!tbl || tbl.length === 0) return null;
+      if (!tbl || tbl.length < 2) return null;
       if (distM <= 0) return 0;
       for (let i = 1; i < tbl.length; i++) {
         if (distM <= tbl[i].distM) {
@@ -887,7 +980,8 @@
 
     function refreshTimingBoardStatic() {
       document.getElementById('timeBest').textContent = formatLapTime(refBestData.totalTime);
-      const opt = sessionBestSectors.s1 + sessionBestSectors.s2 + sessionBestSectors.s3;
+      const hasAllOpt = sessionBestSectors.s1 !== null && sessionBestSectors.s2 !== null && sessionBestSectors.s3 !== null;
+      const opt = hasAllOpt ? (sessionBestSectors.s1 + sessionBestSectors.s2 + sessionBestSectors.s3) : null;
       document.getElementById('timeOpt').textContent = formatLapTime(opt);
       document.getElementById('headerCourseBadge').textContent = `📍 ${courseConfig.short} (${courseConfig.length.toLocaleString()}m)`;
       const shortEl = document.getElementById('hudCourseShort');
@@ -912,12 +1006,27 @@
       document.getElementById('inputS1End').value = c.s1End;
       document.getElementById('inputS2End').value = c.s2End;
       document.getElementById('inputCourseLen').value = c.length;
+      lapState.currentLapNum = isAutoSim ? 1 : 0;
       lapState.lapDistM = 0;
       lapState.lapElapsedSec = 0;
       lapState.currentSector = 1;
       lapState.liveDeltaSec = 0;
+      lapState.s1Time = null;
+      lapState.s2Time = null;
+      lapState.s3Time = null;
+      lapState.lastLapTime = null;
       lapState.s1DoneThisLap = false;
       lapState.s2DoneThisLap = false;
+      lapState.curLapDistTable = [{ distM: 0, timeSec: 0 }];
+      lapState.lastProfileBin = 0;
+      sectorUiState.updateMs = [0, 0, 0];
+      sectorUiState.updateType = [0, 0, 0];
+      ['timeS1', 'timeS2', 'timeS3', 'timeLast'].forEach(id => {
+        document.getElementById(id).textContent = "--'--.---";
+      });
+      ['badgeS1', 'badgeS2', 'badgeS3', 'badgeLast'].forEach(id => {
+        updateDeltaBadge(document.getElementById(id), null);
+      });
       buildDefaultRefTable(c);
     }
 
@@ -935,6 +1044,7 @@
       let bestKey = 'fsw';
       let minKm = Infinity;
       for (const [key, c] of Object.entries(CIRCUIT_DB)) {
+        if (c.lat === null || c.lon === null) continue;
         const dKm = calcGpsDistanceKm(lat, lon, c.lat, c.lon);
         if (dKm < minKm) {
           minKm = dKm;
@@ -963,11 +1073,11 @@
 
     ['inputS1End', 'inputS2End', 'inputCourseLen'].forEach(id => {
       document.getElementById(id).addEventListener('change', () => {
-        const s1 = parseFloat(document.getElementById('inputS1End').value) || 500;
-        const s2 = parseFloat(document.getElementById('inputS2End').value) || 1000;
-        const len = parseFloat(document.getElementById('inputCourseLen').value) || 2000;
-        courseConfig.s1End = Math.min(s1, len - 50);
-        courseConfig.s2End = Math.min(Math.max(s2, courseConfig.s1End + 50), len - 10);
+        const s1 = parseFloat(document.getElementById('inputS1End').value) || 130;
+        const s2 = parseFloat(document.getElementById('inputS2End').value) || 260;
+        const len = parseFloat(document.getElementById('inputCourseLen').value) || 390;
+        courseConfig.s1End = Math.min(s1, len - 20);
+        courseConfig.s2End = Math.min(Math.max(s2, courseConfig.s1End + 20), len - 10);
         courseConfig.length = len;
         refreshTimingBoardStatic();
       });
@@ -1047,6 +1157,8 @@
 
         refBestData = {
           sourceName: file.name.slice(0, 14),
+          isUserLog: true,
+          hasLiveRef: true,
           totalTime: totalT,
           s1: s1T || totalT * 0.3,
           s2: s2T || totalT * 0.35,
@@ -1054,9 +1166,9 @@
           distTimeTable: distTable
         };
 
-        sessionBestSectors.s1 = Math.min(sessionBestSectors.s1, refBestData.s1);
-        sessionBestSectors.s2 = Math.min(sessionBestSectors.s2, refBestData.s2);
-        sessionBestSectors.s3 = Math.min(sessionBestSectors.s3, refBestData.s3);
+        sessionBestSectors.s1 = sessionBestSectors.s1 === null ? refBestData.s1 : Math.min(sessionBestSectors.s1, refBestData.s1);
+        sessionBestSectors.s2 = sessionBestSectors.s2 === null ? refBestData.s2 : Math.min(sessionBestSectors.s2, refBestData.s2);
+        sessionBestSectors.s3 = sessionBestSectors.s3 === null ? refBestData.s3 : Math.min(sessionBestSectors.s3, refBestData.s3);
 
         document.getElementById('labelBestSource').textContent = 'LOG';
         document.getElementById('refLogStatus').textContent =
@@ -1152,7 +1264,9 @@
 
     let telem = {
       spd: 0, rpm: 0, gear: 0, thr: 0, brk: 0, clt: 0, gx: 0, gy: 0, steer: 0,
-      lap: undefined, distM: undefined, lapTime: undefined, lastLap: undefined, lat: undefined, lon: undefined,
+      lap: undefined, distM: undefined, lapTime: undefined, lastLap: undefined,
+      bestLap: undefined, delta: undefined, s1: undefined, s2: undefined, s3: undefined, optLap: undefined,
+      lat: undefined, lon: undefined,
       water: 88, fuel: 74, volts: 14.2, amb: 18, lb: 0, wb: 0, trk: undefined
     };
 
@@ -1232,6 +1346,7 @@
       isSimTrackOutTest = !isSimTrackOutTest;
       if (isSimTrackOutTest) {
         isAutoSim = true;
+        if (lapState.currentLapNum === 0) lapState.currentLapNum = 1;
         document.getElementById('chkAutoSim').checked = true;
         btnSimPitStop.textContent = '🛑 ピット停止 (0 km/h) にして自動停止テスト';
         btnSimPitStop.className = 'w-full py-1.5 bg-rose-600 hover:bg-rose-500 text-white font-extrabold rounded shadow';
@@ -1365,7 +1480,7 @@
           if (data && typeof data.spd !== 'undefined' && !isReviewMode) {
             telem = { ...telem, ...data };
 
-            // Tab5側でサーキットが切り替わったらPC側も自動同期（数値0..3・文字列両対応）
+            // Tab5側でサーキットが切り替わったらPC側も自動同期（数値0..4・文字列TEST両対応）
             if (data.trk !== undefined && data.trk !== null && data.trk !== window._lastSyncedTrk) {
               const matchedKey = resolveCourseKeyFromTrk(data.trk);
               if (matchedKey) {
@@ -1377,7 +1492,8 @@
               }
             }
 
-            if (data.lat && data.lon && Math.abs(data.lat) > 20 && !window._autoCourseDetected) {
+            // TESTコース選択時はスマホGPS座標で別サーキットに勝手に切り替えない
+            if (currentCourseKey !== 'test' && data.lat && data.lon && Math.abs(data.lat) > 20 && !window._autoCourseDetected) {
               window._autoCourseDetected = true;
               selectNearestCourseByCoords(data.lat, data.lon);
             }
@@ -1506,7 +1622,7 @@
 
         const csvHeader = 'Time_s,Speed_kmh,RPM,Gear,Throttle_pct,Brake_pct,Delta_s,LonG,LatG,Steer_deg,LapDist_m,Sector,Lap\n';
         const csvRows = recordedTelemetryLog.map(r =>
-          `${(r.offsetMs / 1000).toFixed(3)},${r.spd},${r.rpm},${formatGear(r.gear)},${r.thr},${r.brk},${(r.delta || 0).toFixed(3)},${r.gx},${r.gy},${r.steer},${Math.round(r.distM || 0)},${r.sector || 1},${r.lapNum || 1}`
+          `${(r.offsetMs / 1000).toFixed(3)},${r.spd},${r.rpm},${formatGear(r.gear)},${r.thr},${r.brk},${(r.delta || 0).toFixed(3)},${r.gx},${r.gy},${r.steer},${Math.round(r.distM || 0)},${r.sector || 1},${r.lapNum || 0}`
         ).join('\n');
         const csvBlob = new Blob([csvHeader + csvRows], { type: 'text/csv' });
         await saveBlobToTarget(csvBlob, `ND27_${courseConfig.short}_LOG_${stamp}.csv`);
@@ -1589,8 +1705,8 @@
 
     // --- コーナー進入最高速 & ボトムスピード検出 ---
     const cornerTracker = {
-      state: 'IDLE',       // 'IDLE' | 'IN_CORNER'
-      recentSpd: [],       // 直近2.5秒の車速履歴（進入直前の真のピーク取得用）
+      state: 'IDLE',
+      recentSpd: [],
       lastSampleMs: 0,
       enterMs: 0,
       entryMax: 0,
@@ -1615,13 +1731,11 @@
       const bannerEl = document.getElementById('cornerSpeedBanner');
       if (!bannerEl) return;
 
-      // 停車・ピットイン時はトラッカーをリセット
       if (telem.spd < 10) {
         cornerTracker.state = 'IDLE';
         cornerTracker.recentSpd = [];
         cornerTracker.exitSinceMs = null;
       } else {
-        // 直近2.5秒の車速バッファを更新（100ms間隔）
         if (nowMs - cornerTracker.lastSampleMs >= 100) {
           cornerTracker.lastSampleMs = nowMs;
           cornerTracker.recentSpd.push({ t: nowMs, spd: telem.spd });
@@ -1650,14 +1764,12 @@
             cornerTracker.exitSinceMs = null;
           }
         } else {
-          // コーナリング中：ボトムスピードと最大横Gを更新
           if (telem.spd < cornerTracker.apexMin) {
             cornerTracker.apexMin = telem.spd;
             cornerTracker.exitSinceMs = null;
           }
           if (absLatG > cornerTracker.maxLatG) cornerTracker.maxLatG = absLatG;
 
-          // 脱出判定：ブレーキOFF＋加速に転じて横Gが抜ける（または+18km/h以上加速）
           const acceleratingOut = (telem.brk < 5 && telem.thr >= 25 && telem.spd >= cornerTracker.apexMin + 5 && absLatG < 0.50);
           const fastExit = (telem.brk < 5 && telem.spd >= cornerTracker.apexMin + 18);
 
@@ -1665,11 +1777,10 @@
             if (cornerTracker.exitSinceMs === null) cornerTracker.exitSinceMs = nowMs;
             if (fastExit || (nowMs - cornerTracker.exitSinceMs >= 350)) {
               const spdDrop = cornerTracker.entryMax - cornerTracker.apexMin;
-              // 誤爆ガード：12km/h以上の減速 or 横G 0.55G以上、かつボトム18km/h以上
               if ((spdDrop >= 12 || cornerTracker.maxLatG >= 0.55) && cornerTracker.apexMin >= 18) {
                 cornerTracker.showEntry = Math.round(cornerTracker.entryMax);
                 cornerTracker.showMin = Math.round(cornerTracker.apexMin);
-                cornerTracker.showUntilMs = nowMs + 4500; // 4.5秒表示
+                cornerTracker.showUntilMs = nowMs + 4500;
                 document.getElementById('cornerEntryMax').textContent = cornerTracker.showEntry;
                 document.getElementById('cornerApexMin').textContent = cornerTracker.showMin;
               }
@@ -1679,7 +1790,6 @@
             }
           } else {
             cornerTracker.exitSinceMs = null;
-            // 安全弁：18秒以上コーナリング扱いならリセット
             if (nowMs - cornerTracker.enterMs > 18000) {
               cornerTracker.state = 'IDLE';
             }
@@ -1691,29 +1801,105 @@
       bannerEl.style.opacity = visible ? '1' : '0';
     }
 
-    function finalizeLapOnLineCross(confirmedLapTimeSec) {
-      const fullLap = confirmedLapTimeSec > 5 ? confirmedLapTimeSec : lapState.lapElapsedSec;
-      const s12 = (lapState.s1Time || refBestData.s1) + (lapState.s2Time || refBestData.s2);
-      lapState.s3Time = Math.max(0.5, fullLap - s12);
-      const deltaS3 = lapState.s3Time - refBestData.s3;
-      document.getElementById('timeS3').textContent = formatLapTime(lapState.s3Time);
-      updateDeltaBadge(document.getElementById('badgeS3'), deltaS3);
-      sessionBestSectors.s3 = Math.min(sessionBestSectors.s3, lapState.s3Time);
+    function recordSectorPass(secIdx, secTime, nowMs) {
+      const timeIds  = ['timeS1', 'timeS2', 'timeS3'];
+      const badgeIds = ['badgeS1', 'badgeS2', 'badgeS3'];
+      const secKeys  = ['s1', 's2', 's3'];
+      const k = secKeys[secIdx];
 
+      const prevRef = refBestData[k];
+      const delta = (prevRef !== null && prevRef !== undefined) ? (secTime - prevRef) : null;
+
+      document.getElementById(timeIds[secIdx]).textContent = formatLapTime(secTime);
+      updateDeltaBadge(document.getElementById(badgeIds[secIdx]), delta);
+
+      let uType = 0;
+      if (sessionBestSectors[k] === null || secTime < sessionBestSectors[k]) {
+        uType = (sessionBestSectors[k] === null) ? 0 : -1;
+        sessionBestSectors[k] = secTime;
+      } else {
+        uType = 1;
+      }
+
+      if (refBestData[k] === null || (!refBestData.isUserLog && secTime < refBestData[k])) {
+        refBestData[k] = secTime;
+      }
+
+      sectorUiState.updateMs[secIdx] = nowMs;
+      sectorUiState.updateType[secIdx] = uType;
+    }
+
+    function finalizeLapOnLineCross(confirmedLapTimeSec, completedDistM, nowMs) {
+      const fullLap = confirmedLapTimeSec > 5 ? confirmedLapTimeSec : lapState.lapElapsedSec;
+      if (fullLap < 5) {
+        lapState.s1DoneThisLap = false;
+        lapState.s2DoneThisLap = false;
+        lapState.curLapDistTable = [{ distM: 0, timeSec: 0 }];
+        lapState.lastProfileBin = 0;
+        return;
+      }
+
+      // S3確定
+      if (lapState.s1Time !== null && lapState.s2Time !== null) {
+        const s3 = Math.max(0.5, fullLap - lapState.s1Time - lapState.s2Time);
+        lapState.s3Time = s3;
+        recordSectorPass(2, s3, nowMs);
+      }
+
+      // LAST 表示＆デルタ計算（ベスト更新前の基準と比較する）
       lapState.lastLapTime = fullLap;
-      const deltaLap = fullLap - refBestData.totalTime;
+      const prevBest = refBestData.totalTime;
+      const deltaLap = (prevBest !== null && prevBest !== undefined) ? (fullLap - prevBest) : null;
       document.getElementById('timeLast').textContent = formatLapTime(fullLap);
       updateDeltaBadge(document.getElementById('badgeLast'), deltaLap);
 
-      if (fullLap < refBestData.totalTime) {
+      // 完走ラップの10m通過タイム表をベスト基準として保存（2周目以降のリアルタイムBEST Δ用）
+      const isBetterThanRef = (refBestData.totalTime === null) ||
+                              (!refBestData.isUserLog && (!refBestData.hasLiveRef || fullLap < refBestData.totalTime)) ||
+                              (fullLap < refBestData.totalTime);
+
+      if (isBetterThanRef && completedDistM >= 100) {
         refBestData.totalTime = fullLap;
+        refBestData.hasLiveRef = true;
+        if (lapState.curLapDistTable.length >= 5) {
+          const cloned = lapState.curLapDistTable.slice();
+          const lastPt = cloned[cloned.length - 1];
+          if (completedDistM > lastPt.distM) {
+            cloned.push({ distM: completedDistM, timeSec: fullLap });
+          }
+          refBestData.distTimeTable = cloned;
+        }
         document.getElementById('timeBest').textContent = formatLapTime(fullLap);
         document.getElementById('labelBestSource').textContent = 'SOLO!';
+        document.getElementById('refLogStatus').textContent =
+          `現在の基準: セッションBEST (BEST ${formatLapTime(fullLap)} / 10mプロファイル学習済)`;
       }
+
+      // TESTコース選択時は1周の実測距離から全長とS1/S2境界（3等分）を自動学習してTab5と同期
+      if (currentCourseKey === 'test' && completedDistM >= 100) {
+        const learnedLen = Math.round(completedDistM);
+        courseConfig.length = learnedLen;
+        courseConfig.s1End  = Math.round(learnedLen / 3);
+        courseConfig.s2End  = Math.round((learnedLen * 2) / 3);
+        document.getElementById('inputCourseLen').value = courseConfig.length;
+        document.getElementById('inputS1End').value = courseConfig.s1End;
+        document.getElementById('inputS2End').value = courseConfig.s2End;
+      }
+
       refreshTimingBoardStatic();
 
       lapState.s1DoneThisLap = false;
       lapState.s2DoneThisLap = false;
+      lapState.curLapDistTable = [{ distM: 0, timeSec: 0 }];
+      lapState.lastProfileBin = 0;
+    }
+
+    function pushLapProfilePoint(distM, timeSec) {
+      const bin = Math.floor(distM / 10);
+      if (bin > lapState.lastProfileBin && bin <= 650 && timeSec > 0) {
+        lapState.lastProfileBin = bin;
+        lapState.curLapDistTable.push({ distM: distM, timeSec: timeSec });
+      }
     }
 
     function updateLapAndSectorTiming(nowMs) {
@@ -1727,42 +1913,78 @@
       const hasSoloMasterData = !isAutoSim && isCarLinked && (typeof telem.distM === 'number') && (typeof telem.lapTime === 'number');
 
       if (hasSoloMasterData) {
-        document.getElementById('soloSyncBadge').textContent = 'SOLO2: MASTER SYNC';
+        const incomingLap = typeof telem.lap === 'number' ? telem.lap : 0;
+
+        // スタートライン通過前（lap === 0）は計測待機表示にする
+        if (incomingLap === 0) {
+          document.getElementById('soloSyncBadge').textContent = currentCourseKey === 'test' ? 'SOLO2: TEST WAIT' : 'SOLO2: WAIT START';
+          document.getElementById('soloSyncBadge').className = 'mono text-cyan-400 font-bold';
+          lapState.currentLapNum = 0;
+          lapState.lapDistM = 0;
+          lapState.lapElapsedSec = 0;
+          lapState.currentSector = 1;
+          lapState.liveDeltaSec = 0;
+          document.getElementById('hudLapNum').textContent = 'LAP --';
+          document.getElementById('hudLapDist').textContent = '0m [WAIT]';
+          document.getElementById('hudCurrentSector').textContent = 'WAIT';
+          document.getElementById('hudLapTime').textContent = "0'00.000";
+          const liveDeltaBadge = document.getElementById('hudLiveDeltaBadge');
+          liveDeltaBadge.textContent = 'WAIT';
+          liveDeltaBadge.className = 'px-1 py-[1px] rounded-sm bg-slate-800 text-slate-400 mono text-[calc(0.45rem*var(--ui-scale))] font-bold border border-white/10';
+          updateSectorBoardHighlights(nowMs);
+          return;
+        }
+
+        document.getElementById('soloSyncBadge').textContent = currentCourseKey === 'test' ? 'SOLO2: TEST SYNC' : 'SOLO2: MASTER SYNC';
         document.getElementById('soloSyncBadge').className = 'mono text-emerald-400 font-extrabold';
 
         const prevDist = lapState.lapDistM;
         const curDist = telem.distM;
-        const incomingLap = telem.lap || lapState.currentLapNum;
 
-        const crossedStartFinish =
-          (incomingLap > lapState.currentLapNum) ||
-          (prevDist > courseConfig.length * 0.65 && curDist < courseConfig.length * 0.15);
+        if (lapState.currentLapNum === 0) {
+          // 初回スタートライン通過（LAP 1 開始）
+          lapState.currentLapNum = incomingLap;
+          lapState.lapDistM = curDist;
+          lapState.lapElapsedSec = telem.lapTime;
+          lapState.s1DoneThisLap = false;
+          lapState.s2DoneThisLap = false;
+          lapState.curLapDistTable = [{ distM: 0, timeSec: 0 }];
+          lapState.lastProfileBin = 0;
+        } else {
+          const crossedStartFinish =
+            (incomingLap > lapState.currentLapNum) ||
+            (prevDist > courseConfig.length * 0.65 && curDist < courseConfig.length * 0.15);
 
-        if (crossedStartFinish) {
-          const officialLastLap = (telem.lastLap && telem.lastLap > 5) ? telem.lastLap : lapState.lapElapsedSec;
-          finalizeLapOnLineCross(officialLastLap);
-          lapState.currentLapNum = incomingLap > lapState.currentLapNum ? incomingLap : (lapState.currentLapNum + 1);
+          if (crossedStartFinish) {
+            const officialLastLap = (telem.lastLap && telem.lastLap > 5) ? telem.lastLap : lapState.lapElapsedSec;
+            finalizeLapOnLineCross(officialLastLap, prevDist, nowMs);
+            lapState.currentLapNum = incomingLap > lapState.currentLapNum ? incomingLap : (lapState.currentLapNum + 1);
+          }
+
+          lapState.lapDistM = curDist;
+          lapState.lapElapsedSec = telem.lapTime;
         }
 
-        lapState.lapDistM = curDist;
-        lapState.lapElapsedSec = telem.lapTime;
+        pushLapProfilePoint(lapState.lapDistM, lapState.lapElapsedSec);
 
         if (!lapState.s1DoneThisLap && prevDist < courseConfig.s1End && curDist >= courseConfig.s1End) {
           lapState.s1DoneThisLap = true;
           lapState.s1Time = lapState.lapElapsedSec;
-          const deltaS1 = lapState.s1Time - refBestData.s1;
-          document.getElementById('timeS1').textContent = formatLapTime(lapState.s1Time);
-          updateDeltaBadge(document.getElementById('badgeS1'), deltaS1);
-          sessionBestSectors.s1 = Math.min(sessionBestSectors.s1, lapState.s1Time);
+          recordSectorPass(0, lapState.s1Time, nowMs);
         }
 
         if (!lapState.s2DoneThisLap && prevDist < courseConfig.s2End && curDist >= courseConfig.s2End) {
           lapState.s2DoneThisLap = true;
-          lapState.s2Time = lapState.lapElapsedSec - (lapState.s1Time || refBestData.s1);
-          const deltaS2 = lapState.s2Time - refBestData.s2;
-          document.getElementById('timeS2').textContent = formatLapTime(lapState.s2Time);
-          updateDeltaBadge(document.getElementById('badgeS2'), deltaS2);
-          sessionBestSectors.s2 = Math.min(sessionBestSectors.s2, lapState.s2Time);
+          lapState.s2Time = lapState.lapElapsedSec - (lapState.s1Time || 0);
+          recordSectorPass(1, lapState.s2Time, nowMs);
+        }
+
+        // 将来Tab5からbestLapが直接送られてきた場合の反映
+        if (typeof telem.bestLap === 'number' && telem.bestLap > 5) {
+          if (refBestData.totalTime === null || telem.bestLap < refBestData.totalTime) {
+            refBestData.totalTime = telem.bestLap;
+            document.getElementById('timeBest').textContent = formatLapTime(telem.bestLap);
+          }
         }
 
       } else {
@@ -1770,29 +1992,28 @@
         document.getElementById('soloSyncBadge').className = isAutoSim ? 'mono text-amber-400 font-bold' : 'mono text-slate-400 font-bold';
 
         if (telem.spd > 1) {
+          if (lapState.currentLapNum === 0) lapState.currentLapNum = 1;
           const dMeters = (telem.spd / 3.6) * dtSec;
           const prevDist = lapState.lapDistM;
           lapState.lapDistM += dMeters;
           lapState.lapElapsedSec += dtSec;
 
-          if (prevDist < courseConfig.s1End && lapState.lapDistM >= courseConfig.s1End) {
+          pushLapProfilePoint(lapState.lapDistM, lapState.lapElapsedSec);
+
+          if (!lapState.s1DoneThisLap && prevDist < courseConfig.s1End && lapState.lapDistM >= courseConfig.s1End) {
+            lapState.s1DoneThisLap = true;
             lapState.s1Time = lapState.lapElapsedSec;
-            const deltaS1 = lapState.s1Time - refBestData.s1;
-            document.getElementById('timeS1').textContent = formatLapTime(lapState.s1Time);
-            updateDeltaBadge(document.getElementById('badgeS1'), deltaS1);
-            sessionBestSectors.s1 = Math.min(sessionBestSectors.s1, lapState.s1Time);
+            recordSectorPass(0, lapState.s1Time, nowMs);
           }
 
-          if (prevDist < courseConfig.s2End && lapState.lapDistM >= courseConfig.s2End) {
-            lapState.s2Time = lapState.lapElapsedSec - (lapState.s1Time || refBestData.s1);
-            const deltaS2 = lapState.s2Time - refBestData.s2;
-            document.getElementById('timeS2').textContent = formatLapTime(lapState.s2Time);
-            updateDeltaBadge(document.getElementById('badgeS2'), deltaS2);
-            sessionBestSectors.s2 = Math.min(sessionBestSectors.s2, lapState.s2Time);
+          if (!lapState.s2DoneThisLap && prevDist < courseConfig.s2End && lapState.lapDistM >= courseConfig.s2End) {
+            lapState.s2DoneThisLap = true;
+            lapState.s2Time = lapState.lapElapsedSec - (lapState.s1Time || 0);
+            recordSectorPass(1, lapState.s2Time, nowMs);
           }
 
           if (lapState.lapDistM >= courseConfig.length) {
-            finalizeLapOnLineCross(lapState.lapElapsedSec);
+            finalizeLapOnLineCross(lapState.lapElapsedSec, lapState.lapDistM, nowMs);
             lapState.currentLapNum += 1;
             lapState.lapDistM = lapState.lapDistM % courseConfig.length;
             lapState.lapElapsedSec = 0;
@@ -1808,15 +2029,29 @@
         lapState.currentSector = 3;
       }
 
-      document.getElementById('hudLapNum').textContent = `LAP ${String(lapState.currentLapNum).padStart(2, '0')}`;
+      document.getElementById('hudLapNum').textContent = lapState.currentLapNum > 0
+        ? `LAP ${String(lapState.currentLapNum).padStart(2, '0')}`
+        : 'LAP --';
       document.getElementById('hudLapDist').textContent =
         `${Math.round(lapState.lapDistM).toLocaleString()}m [S${lapState.currentSector}]`;
-      document.getElementById('hudCurrentSector').textContent = `SECTOR ${lapState.currentSector}`;
+      document.getElementById('hudCurrentSector').textContent = lapState.currentLapNum > 0
+        ? `SECTOR ${lapState.currentSector}`
+        : 'WAIT';
       document.getElementById('hudLapTime').textContent = formatLapTime(lapState.lapElapsedSec);
 
-      const refTimeNow = getRefTimeAtDistance(lapState.lapDistM);
       const liveDeltaBadge = document.getElementById('hudLiveDeltaBadge');
-      if (refTimeNow !== null && lapState.lapDistM > 15) {
+      const hasExternalDelta = (typeof telem.delta === 'number' && !isAutoSim && isCarLinked);
+      const refTimeNow = getRefTimeAtDistance(lapState.lapDistM);
+
+      if (hasExternalDelta) {
+        const diff = telem.delta;
+        lapState.liveDeltaSec = Math.max(-2.5, Math.min(2.5, diff));
+        const sign = diff >= 0 ? '+' : '';
+        liveDeltaBadge.textContent = `${sign}${diff.toFixed(2)}`;
+        liveDeltaBadge.className = diff <= 0
+          ? 'px-1 py-[1px] rounded-sm bg-blue-600 text-white mono text-[calc(0.45rem*var(--ui-scale))] font-bold'
+          : 'px-1 py-[1px] rounded-sm bg-rose-600 text-white mono text-[calc(0.45rem*var(--ui-scale))] font-bold';
+      } else if (refTimeNow !== null && lapState.lapDistM > 15 && lapState.currentLapNum > 0) {
         const diff = lapState.lapElapsedSec - refTimeNow;
         lapState.liveDeltaSec = Math.max(-2.5, Math.min(2.5, diff));
         const sign = diff >= 0 ? '+' : '';
@@ -1829,6 +2064,8 @@
         liveDeltaBadge.textContent = 'LIVE';
         liveDeltaBadge.className = 'px-1 py-[1px] rounded-sm bg-cyan-950 text-cyan-300 mono text-[calc(0.45rem*var(--ui-scale))] font-bold border border-cyan-500/40';
       }
+
+      updateSectorBoardHighlights(nowMs);
     }
 
     const revSeek = document.getElementById('revSeek');
@@ -2061,7 +2298,10 @@
     const drawerSim = document.getElementById('drawerSim');
     document.getElementById('btnToggleSim').addEventListener('click', () => drawerSim.classList.toggle('translate-x-full'));
     document.getElementById('btnCloseSim').addEventListener('click', () => drawerSim.classList.add('translate-x-full'));
-    document.getElementById('chkAutoSim').addEventListener('change', (e) => isAutoSim = e.target.checked);
+    document.getElementById('chkAutoSim').addEventListener('change', (e) => {
+      isAutoSim = e.target.checked;
+      if (isAutoSim && lapState.currentLapNum === 0) lapState.currentLapNum = 1;
+    });
 
     let simPhase = 4.2;
     const oscilloCanvas = document.getElementById('oscilloCanvas');
@@ -2092,6 +2332,7 @@
 
     function renderBurnInCompositeFrame() {
       const CW = 1920, CH = 1080;
+      const nowMs = performance.now();
       compCtx.fillStyle = '#000000';
       compCtx.fillRect(0, 0, CW, CH);
 
@@ -2336,18 +2577,37 @@
         const bTim = getBox('panelTimingBoard');
         drawPanelBg(bTim);
         const rows = [
-          { s: '3', t: document.getElementById('timeS3').textContent, d: document.getElementById('badgeS3').textContent, bg: document.getElementById('badgeS3').className.includes('rose') ? '#e11d48' : (document.getElementById('badgeS3').className.includes('blue') ? '#2563eb' : '#334155'), c: '#fff' },
-          { s: '2', t: document.getElementById('timeS2').textContent, d: document.getElementById('badgeS2').textContent, bg: document.getElementById('badgeS2').className.includes('rose') ? '#e11d48' : (document.getElementById('badgeS2').className.includes('blue') ? '#2563eb' : '#334155'), c: '#fff' },
-          { s: '1', t: document.getElementById('timeS1').textContent, d: document.getElementById('badgeS1').textContent, bg: document.getElementById('badgeS1').className.includes('rose') ? '#e11d48' : (document.getElementById('badgeS1').className.includes('blue') ? '#2563eb' : '#334155'), c: '#fff' },
-          { s: 'LAST', t: document.getElementById('timeLast').textContent, d: document.getElementById('badgeLast').textContent, bg: document.getElementById('badgeLast').className.includes('rose') ? '#e11d48' : (document.getElementById('badgeLast').className.includes('blue') ? '#2563eb' : '#334155'), c: '#fff' },
-          { s: 'BEST', t: document.getElementById('timeBest').textContent, d: document.getElementById('labelBestSource').textContent, bg: 'transparent', c: '#34d399' },
-          { s: 'OPT.', t: document.getElementById('timeOpt').textContent, d: 'IDEAL', bg: 'transparent', c: '#fbbf24' }
+          { s: '3', secIdx: 2, t: document.getElementById('timeS3').textContent, d: document.getElementById('badgeS3').textContent, bg: document.getElementById('badgeS3').className.includes('rose') ? '#e11d48' : (document.getElementById('badgeS3').className.includes('blue') ? '#2563eb' : '#334155'), c: '#fff' },
+          { s: '2', secIdx: 1, t: document.getElementById('timeS2').textContent, d: document.getElementById('badgeS2').textContent, bg: document.getElementById('badgeS2').className.includes('rose') ? '#e11d48' : (document.getElementById('badgeS2').className.includes('blue') ? '#2563eb' : '#334155'), c: '#fff' },
+          { s: '1', secIdx: 0, t: document.getElementById('timeS1').textContent, d: document.getElementById('badgeS1').textContent, bg: document.getElementById('badgeS1').className.includes('rose') ? '#e11d48' : (document.getElementById('badgeS1').className.includes('blue') ? '#2563eb' : '#334155'), c: '#fff' },
+          { s: 'LAST', secIdx: -1, t: document.getElementById('timeLast').textContent, d: document.getElementById('badgeLast').textContent, bg: document.getElementById('badgeLast').className.includes('rose') ? '#e11d48' : (document.getElementById('badgeLast').className.includes('blue') ? '#2563eb' : '#334155'), c: '#fff' },
+          { s: 'BEST', secIdx: -1, t: document.getElementById('timeBest').textContent, d: document.getElementById('labelBestSource').textContent, bg: 'transparent', c: '#34d399' },
+          { s: 'OPT.', secIdx: -1, t: document.getElementById('timeOpt').textContent, d: 'IDEAL', bg: 'transparent', c: '#fbbf24' }
         ];
         const rowH = (bTim.h - 14) / 6;
         rows.forEach((r, idx) => {
           const ry = bTim.y + 8 + idx * rowH;
+          let txtColor = r.c === '#34d399' || r.c === '#fbbf24' ? r.c : '#cbd5e1';
+          if (r.secIdx >= 0) {
+            const vs = getSectorVisualState(r.secIdx, nowMs);
+            const uType = sectorUiState.updateType[r.secIdx];
+            if (vs === 3) {
+              compCtx.fillStyle = uType < 0 ? 'rgba(16, 185, 129, 0.85)' : (uType > 0 ? 'rgba(225, 29, 72, 0.85)' : 'rgba(6, 182, 212, 0.85)');
+              compCtx.fillRect(bTim.x + 4, ry, bTim.w - 8, rowH - 2);
+              txtColor = '#ffffff';
+            } else if (vs === 2) {
+              compCtx.fillStyle = uType < 0 ? 'rgba(16, 185, 129, 0.22)' : (uType > 0 ? 'rgba(225, 29, 72, 0.22)' : 'rgba(6, 182, 212, 0.22)');
+              compCtx.fillRect(bTim.x + 4, ry, bTim.w - 8, rowH - 2);
+              txtColor = uType < 0 ? '#34d399' : (uType > 0 ? '#fda4af' : '#67e8f9');
+            } else if (vs === 1) {
+              compCtx.fillStyle = 'rgba(250, 204, 21, 0.12)';
+              compCtx.fillRect(bTim.x + 4, ry, bTim.w - 8, rowH - 2);
+              txtColor = '#facc15';
+            }
+          }
+
           compCtx.font = `bold ${Math.round(rowH * 0.68)}px "JetBrains Mono", monospace`;
-          compCtx.fillStyle = r.c === '#34d399' || r.c === '#fbbf24' ? r.c : '#cbd5e1';
+          compCtx.fillStyle = txtColor;
           compCtx.fillText(r.s, bTim.x + 8, ry + rowH * 0.72);
           compCtx.textAlign = 'right';
           compCtx.fillText(r.t, bTim.x + bTim.w * 0.64, ry + rowH * 0.72);
@@ -2451,7 +2711,7 @@
         compCtx.textAlign = 'left';
 
         // コーナー脱出スピードの焼き込み（表示中のみ）
-        if (performance.now() < cornerTracker.showUntilMs) {
+        if (nowMs < cornerTracker.showUntilMs) {
           const bw = 420, bh = 112;
           const bx = (CW - bw) / 2;
           const by = CH * 0.42 - bh / 2;
