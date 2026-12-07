@@ -845,10 +845,10 @@
           numEl.style.color = uType < 0 ? '#34d399' : (uType > 0 ? '#fb7185' : '#22d3ee');
           timeEl.style.color = uType < 0 ? '#34d399' : (uType > 0 ? '#fda4af' : '#67e8f9');
         } else if (vs === 1) {
-          // 走行中セクタ（黄色文字）
+          // 走行中セクタ（セクタ番号だけ黄色・タイムは白のまま）
           rowEl.style.backgroundColor = 'rgba(250, 204, 21, 0.10)';
           numEl.style.color = '#facc15';
-          timeEl.style.color = '#facc15';
+          timeEl.style.color = '';
         } else {
           // 通常
           rowEl.style.backgroundColor = 'transparent';
@@ -2587,39 +2587,34 @@
         const rowH = (bTim.h - 14) / 6;
         rows.forEach((r, idx) => {
           const ry = bTim.y + 8 + idx * rowH;
-          let txtColor = r.c === '#34d399' || r.c === '#fbbf24' ? r.c : '#cbd5e1';
+          let lblColor = r.c === '#34d399' || r.c === '#fbbf24' ? r.c : '#cbd5e1';
+          let txtColor = lblColor;
           if (r.secIdx >= 0) {
             const vs = getSectorVisualState(r.secIdx, nowMs);
             const uType = sectorUiState.updateType[r.secIdx];
             if (vs === 3) {
               compCtx.fillStyle = uType < 0 ? 'rgba(16, 185, 129, 0.85)' : (uType > 0 ? 'rgba(225, 29, 72, 0.85)' : 'rgba(6, 182, 212, 0.85)');
               compCtx.fillRect(bTim.x + 4, ry, bTim.w - 8, rowH - 2);
+              lblColor = '#ffffff';
               txtColor = '#ffffff';
             } else if (vs === 2) {
               compCtx.fillStyle = uType < 0 ? 'rgba(16, 185, 129, 0.22)' : (uType > 0 ? 'rgba(225, 29, 72, 0.22)' : 'rgba(6, 182, 212, 0.22)');
               compCtx.fillRect(bTim.x + 4, ry, bTim.w - 8, rowH - 2);
-              txtColor = uType < 0 ? '#34d399' : (uType > 0 ? '#fda4af' : '#67e8f9');
+              lblColor = uType < 0 ? '#34d399' : (uType > 0 ? '#fda4af' : '#67e8f9');
+              txtColor = lblColor;
             } else if (vs === 1) {
               compCtx.fillStyle = 'rgba(250, 204, 21, 0.12)';
               compCtx.fillRect(bTim.x + 4, ry, bTim.w - 8, rowH - 2);
-              txtColor = '#facc15';
+              lblColor = '#facc15'; // セクタ番号だけ黄色
             }
           }
 
           compCtx.font = `bold ${Math.round(rowH * 0.68)}px "JetBrains Mono", monospace`;
-          compCtx.fillStyle = txtColor;
+          compCtx.fillStyle = lblColor;
           compCtx.fillText(r.s, bTim.x + 8, ry + rowH * 0.72);
+          compCtx.fillStyle = txtColor;
           compCtx.textAlign = 'right';
           compCtx.fillText(r.t, bTim.x + bTim.w * 0.64, ry + rowH * 0.72);
-          compCtx.textAlign = 'left';
-
-          if (r.bg !== 'transparent') {
-            compCtx.fillStyle = r.bg;
-            compCtx.fillRect(bTim.x + bTim.w * 0.67, ry + 1, bTim.w * 0.29, rowH - 3);
-          }
-          compCtx.fillStyle = r.c;
-          compCtx.textAlign = 'center';
-          compCtx.fillText(r.d, bTim.x + bTim.w * 0.815, ry + rowH * 0.72);
           compCtx.textAlign = 'left';
         });
 
