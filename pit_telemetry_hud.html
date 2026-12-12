@@ -835,22 +835,44 @@
       s3DoneThisLap: false,
       curLapDistTable: [{ distM: 0, timeSec: 0 }],
       lastProfileBin: 0,
-      lastFrameMs: performance.now()
+      lastFrameMs: performance.now(),
+      // Solo lastLap 遅延到着・16bit折り返し補正用ステート
+      lastKnownSoloLastLap: null,
+      lastCrossMs: 0,
+      lastCrossElapsedSec: null,
+      lastCrossDistM: 0,
+      lastCrossS1: null,
+      lastCrossS2: null,
+      lastCrossS3: null,
+      lastCrossPrevBest: null,
+      lastCrossAwaitSoloUpdate: false
     };
 
-    // セクタ切替フラッシュ＆ハイライト管理 (0=S1, 1=S2, 2=S3, 3=S4)
-    const sectorUiState = {
-      updateMs: [0, 0, 0, 0],
-      updateType: [0, 0, 0, 0] // -1=ベスト更新(緑), 1=遅れ(赤), 0=初回(シアン)
-    };
+    // AiM SmartyCam 16bit (65.536秒周期) ラップタイムの折り返し漏れ自動補正 & 異常値ガード
+    const AIM_16BIT_PERIOD_SEC = 65.536;
 
-    function getSectorVisualState(idx, nowMs) {
-      if (idx < 0 || idx >= courseConfig.secCount) return 0;
-      if (sectorUiState.updateMs[idx] > 0) {
-        const el = nowMs - sectorUiState.updateMs[idx];
-        if (el < 600)  return 3; // 確定フラッシュ (0〜0.6s)
-        if (el < 4000) return 2; // 確定ハイライト (0.6〜4.0s)
+    function getMinPlausibleLapSec() {
+      // コース全長から物理的な最短ラップ下限を算出（平均280km/h相当・最低10秒）
+      const len = courseConfig.length || 1000;
+      return Math.max(10, len / 77.8);
+    }
+
+    function unwrapAim16Sec(rawSec, hintSec) {
+      if (rawSec === null || rawSec === undefined || isNaN(rawSec) || rawSec <= 0) return rawSec;
+      const minPlausible = getMinPlausibleLapSec();
+      if (hintSec === null || hintSec === undefined || isNaN(hintSec) || hintSec < minPlausible) {
+        return rawSec;
       }
+      // 既にヒント付近（±15秒以内）ならそのまま使用
+      if (Math.abs(rawSec - hintSec) <= 15.0) return rawSec;
+      const mod = ((rawSec % AIM_16BIT_PERIOD_SEC) + AIM_16BIT_PERIOD_SEC) % AIM_16BIT_PERIOD_SEC;
+      const k = Math.round((hintSec - mod) / AIM_16BIT_PERIOD_SEC);
+      const unwrapped = Math.max(0, k) * AIM_16BIT_PERIOD_SEC + mod;
+      if (Math.abs(unwrapped - hintSec) <= 15.0) {
+        return unwrapped;
+      }
+      return rawSec;
+    }
       if (lapState.currentLapNum > 0 && lapState.currentSector === (idx + 1)) {
         return 1; // 現在走行中（黄色文字）
       }
@@ -1116,15 +1138,15 @@
       lapState.s3DoneThisLap = false;
       lapState.curLapDistTable = [{ distM: 0, timeSec: 0 }];
       lapState.lastProfileBin = 0;
-
-      sectorUiState.updateMs = [0, 0, 0, 0];
-      sectorUiState.updateType = [0, 0, 0, 0];
-      ['timeS1', 'timeS2', 'timeS3', 'timeS4', 'timeLast'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) el.textContent = "--'--.---";
-      });
-      ['badgeS1', 'badgeS2', 'badgeS3', 'badgeS4', 'badgeLast'].forEach(id => {
-        updateDeltaBadge(document.getElementById(id), null);
+      lapState.lastKnownSoloLastLap = null;
+      lapState.lastCrossMs = 0;
+      lapState.lastCrossElapsedSec = null;
+      lapState.lastCrossDistM = 0;
+      lapState.lastCrossS1 = null;
+      lapState.lastCrossS2 = null;
+      lapState.lastCrossS3 = null;
+      lapState.lastCrossPrevBest = null;
+      lapState.lastCrossAwaitSoloUpdate = false;
       });
       buildDefaultRefTable(c);
     }
@@ -1900,80 +1922,63 @@
             cornerTracker.enterMs = nowMs;
             cornerTracker.entryMax = peak;
             cornerTracker.apexMin = telem.spd;
-            cornerTracker.maxLatG = absLatG;
-            cornerTracker.exitSinceMs = null;
-          }
-        } else {
-          if (telem.spd < cornerTracker.apexMin) {
-            cornerTracker.apexMin = telem.spd;
-            cornerTracker.exitSinceMs = null;
-          }
-          if (absLatG > cornerTracker.maxLatG) cornerTracker.maxLatG = absLatG;
+    // ライン通過後に Solo 公式 lastLap が遅れて届いたときに LAST / 最終セクタ / BEST を後追い補正
+    function applyLateOfficialLapCorrection(correctedLapSec, nowMs) {
+      const minPlausible = getMinPlausibleLapSec();
+      if (!correctedLapSec || correctedLapSec < minPlausible) return;
 
-          const acceleratingOut = (telem.brk < 5 && telem.thr >= 25 && telem.spd >= cornerTracker.apexMin + 5 && absLatG < 0.50);
-          const fastExit = (telem.brk < 5 && telem.spd >= cornerTracker.apexMin + 18);
+      lapState.lastLapTime = correctedLapSec;
+      const deltaLap = (lapState.lastCrossPrevBest !== null && lapState.lastCrossPrevBest !== undefined)
+        ? (correctedLapSec - lapState.lastCrossPrevBest)
+        : null;
+      document.getElementById('timeLast').textContent = formatLapTime(correctedLapSec);
+      updateDeltaBadge(document.getElementById('badgeLast'), deltaLap);
 
-          if (acceleratingOut || fastExit) {
-            if (cornerTracker.exitSinceMs === null) cornerTracker.exitSinceMs = nowMs;
-            if (fastExit || (nowMs - cornerTracker.exitSinceMs >= 350)) {
-              const spdDrop = cornerTracker.entryMax - cornerTracker.apexMin;
-              if ((spdDrop >= 12 || cornerTracker.maxLatG >= 0.55) && cornerTracker.apexMin >= 18) {
-                cornerTracker.showEntry = Math.round(cornerTracker.entryMax);
-                cornerTracker.showMin = Math.round(cornerTracker.apexMin);
-                cornerTracker.showUntilMs = nowMs + 4500;
-                document.getElementById('cornerEntryMax').textContent = cornerTracker.showEntry;
-                document.getElementById('cornerApexMin').textContent = cornerTracker.showMin;
-              }
-              cornerTracker.state = 'IDLE';
-              cornerTracker.recentSpd = [{ t: nowMs, spd: telem.spd }];
-              cornerTracker.exitSinceMs = null;
-            }
-          } else {
-            cornerTracker.exitSinceMs = null;
-            if (nowMs - cornerTracker.enterMs > 18000) {
-              cornerTracker.state = 'IDLE';
-            }
+      // 最終セクタ（S4 または S3）を再計算して更新
+      if (courseConfig.secCount === 4) {
+        if (lapState.lastCrossS1 !== null && lapState.lastCrossS2 !== null && lapState.lastCrossS3 !== null) {
+          const s4 = correctedLapSec - lapState.lastCrossS1 - lapState.lastCrossS2 - lapState.lastCrossS3;
+          if (s4 > 1.0) {
+            lapState.s4Time = s4;
+            recordSectorPass(3, s4, nowMs);
+          }
+        }
+      } else {
+        if (lapState.lastCrossS1 !== null && lapState.lastCrossS2 !== null) {
+          const s3 = correctedLapSec - lapState.lastCrossS1 - lapState.lastCrossS2;
+          if (s3 > 1.0) {
+            lapState.s3Time = s3;
+            recordSectorPass(2, s3, nowMs);
           }
         }
       }
 
-      const visible = !isReviewMode && !driveModeActive && (nowMs < cornerTracker.showUntilMs);
-      bannerEl.style.opacity = visible ? '1' : '0';
+      // 物理的に妥当なベスト更新なら反映
+      const isBetter = (refBestData.totalTime === null) ||
+                       (correctedLapSec < refBestData.totalTime);
+      if (isBetter && lapState.lastCrossDistM >= 100) {
+        refBestData.totalTime = correctedLapSec;
+        refBestData.hasLiveRef = true;
+        document.getElementById('timeBest').textContent = formatLapTime(correctedLapSec);
+        document.getElementById('labelBestSource').textContent = 'SOLO!';
+      }
+      refreshTimingBoardStatic();
     }
 
-    // セクタ確定処理（secIdx: 0=S1, 1=S2, 2=S3, 3=S4）
-    function recordSectorPass(secIdx, secTime, nowMs) {
-      const timeIds  = ['timeS1', 'timeS2', 'timeS3', 'timeS4'];
-      const badgeIds = ['badgeS1', 'badgeS2', 'badgeS3', 'badgeS4'];
-      const secKeys  = ['s1', 's2', 's3', 's4'];
-      if (secIdx < 0 || secIdx >= 4) return;
-      const k = secKeys[secIdx];
+    function finalizeLapOnLineCross(confirmedLapTimeSec, completedDistM, nowMs, awaitSoloCorrection = false) {
+      const elapsedHint = lapState.lapElapsedSec;
+      const minPlausible = getMinPlausibleLapSec();
 
-      const prevRef = refBestData[k];
-      const delta = (prevRef !== null && prevRef !== undefined) ? (secTime - prevRef) : null;
+      // 16bit (65.536s) 折り返し漏れを HUD 側でも自動復元（例: 0'36.290 -> 2'47.362）
+      let fullLap = (confirmedLapTimeSec > 5)
+        ? unwrapAim16Sec(confirmedLapTimeSec, elapsedHint)
+        : elapsedHint;
 
-      const timeEl = document.getElementById(timeIds[secIdx]);
-      if (timeEl) timeEl.textContent = formatLapTime(secTime);
-      updateDeltaBadge(document.getElementById(badgeIds[secIdx]), delta);
-
-      let uType = 0;
-      if (sessionBestSectors[k] === null || secTime < sessionBestSectors[k]) {
-        uType = (sessionBestSectors[k] === null) ? 0 : -1;
-        sessionBestSectors[k] = secTime;
-      } else {
-        uType = 1;
+      // それでも物理的下限未満の異常値なら走行実測タイムへフォールバック
+      if (fullLap < minPlausible && elapsedHint >= minPlausible) {
+        fullLap = elapsedHint;
       }
 
-      if (refBestData[k] === null || (!refBestData.isUserLog && secTime < refBestData[k])) {
-        refBestData[k] = secTime;
-      }
-
-      sectorUiState.updateMs[secIdx] = nowMs;
-      sectorUiState.updateType[secIdx] = uType;
-    }
-
-    function finalizeLapOnLineCross(confirmedLapTimeSec, completedDistM, nowMs) {
-      const fullLap = confirmedLapTimeSec > 5 ? confirmedLapTimeSec : lapState.lapElapsedSec;
       if (fullLap < 5) {
         lapState.s1DoneThisLap = false;
         lapState.s2DoneThisLap = false;
@@ -1983,18 +1988,32 @@
         return;
       }
 
+      // 後追い補正用のスナップショット保存
+      lapState.lastCrossMs = nowMs;
+      lapState.lastCrossElapsedSec = elapsedHint;
+      lapState.lastCrossDistM = completedDistM;
+      lapState.lastCrossS1 = lapState.s1Time;
+      lapState.lastCrossS2 = lapState.s2Time;
+      lapState.lastCrossS3 = lapState.s3Time;
+      lapState.lastCrossPrevBest = refBestData.totalTime;
+      lapState.lastCrossAwaitSoloUpdate = awaitSoloCorrection;
+
       // 最終セクタ確定（4セクタ時はS4、3セクタ時はS3）
       if (courseConfig.secCount === 4) {
         if (lapState.s1Time !== null && lapState.s2Time !== null && lapState.s3Time !== null) {
-          const s4 = Math.max(0.5, fullLap - lapState.s1Time - lapState.s2Time - lapState.s3Time);
-          lapState.s4Time = s4;
-          recordSectorPass(3, s4, nowMs);
+          const s4 = fullLap - lapState.s1Time - lapState.s2Time - lapState.s3Time;
+          if (s4 > 1.0) {
+            lapState.s4Time = s4;
+            recordSectorPass(3, s4, nowMs);
+          }
         }
       } else {
         if (lapState.s1Time !== null && lapState.s2Time !== null) {
-          const s3 = Math.max(0.5, fullLap - lapState.s1Time - lapState.s2Time);
-          lapState.s3Time = s3;
-          recordSectorPass(2, s3, nowMs);
+          const s3 = fullLap - lapState.s1Time - lapState.s2Time;
+          if (s3 > 1.0) {
+            lapState.s3Time = s3;
+            recordSectorPass(2, s3, nowMs);
+          }
         }
       }
 
@@ -2005,12 +2024,15 @@
       document.getElementById('timeLast').textContent = formatLapTime(fullLap);
       updateDeltaBadge(document.getElementById('badgeLast'), deltaLap);
 
-      // 完走ラップの10m通過タイム表をベスト基準として保存（2周目以降のリアルタイムBEST Δ用）
-      const isBetterThanRef = (refBestData.totalTime === null) ||
-                              (!refBestData.isUserLog && (!refBestData.hasLiveRef || fullLap < refBestData.totalTime)) ||
-                              (fullLap < refBestData.totalTime);
+      // 物理的に妥当な周回タイムのみ BEST 基準として保存（偽の0'36秒等でのBEST破壊を防止）
+      const isPlausibleBest = (fullLap >= minPlausible) && (completedDistM >= 100);
+      const isBetterThanRef = isPlausibleBest && (
+        (refBestData.totalTime === null) ||
+        (!refBestData.isUserLog && (!refBestData.hasLiveRef || fullLap < refBestData.totalTime)) ||
+        (fullLap < refBestData.totalTime)
+      );
 
-      if (isBetterThanRef && completedDistM >= 100) {
+      if (isBetterThanRef) {
         refBestData.totalTime = fullLap;
         refBestData.hasLiveRef = true;
         if (lapState.curLapDistTable.length >= 5) {
@@ -2118,9 +2140,30 @@
             (prevDist > courseConfig.length * 0.65 && curDist < courseConfig.length * 0.15);
 
           if (crossedStartFinish) {
-            const officialLastLap = (telem.lastLap && telem.lastLap > 5) ? telem.lastLap : lapState.lapElapsedSec;
-            finalizeLapOnLineCross(officialLastLap, prevDist, nowMs);
+            const hasFreshSoloLast =
+              (typeof telem.lastLap === 'number' && telem.lastLap > 5) &&
+              (telem.lastLap !== lapState.lastKnownSoloLastLap);
+
+            if (hasFreshSoloLast) {
+              lapState.lastKnownSoloLastLap = telem.lastLap;
+              finalizeLapOnLineCross(telem.lastLap, prevDist, nowMs, false);
+            } else {
+              // 0x422(Lap Time) が 0x421(LAP) より遅れて届く場合は一時的に実測値を使い、直後の更新で補正
+              finalizeLapOnLineCross(lapState.lapElapsedSec, prevDist, nowMs, true);
+            }
             lapState.currentLapNum = incomingLap > lapState.currentLapNum ? incomingLap : (lapState.currentLapNum + 1);
+          } else if (
+            lapState.lastCrossAwaitSoloUpdate &&
+            (nowMs - lapState.lastCrossMs <= 5000) &&
+            typeof telem.lastLap === 'number' &&
+            telem.lastLap > 5 &&
+            telem.lastLap !== lapState.lastKnownSoloLastLap
+          ) {
+            // ライン通過から5秒以内に新しい Solo 公式 lastLap が到着したら自動補正
+            lapState.lastKnownSoloLastLap = telem.lastLap;
+            lapState.lastCrossAwaitSoloUpdate = false;
+            const corrected = unwrapAim16Sec(telem.lastLap, lapState.lastCrossElapsedSec);
+            applyLateOfficialLapCorrection(corrected, nowMs);
           }
 
           lapState.lapDistM = curDist;
@@ -2148,11 +2191,15 @@
           recordSectorPass(2, lapState.s3Time, nowMs);
         }
 
-        // Tab5からbestLapが直接送られてきた場合の反映
+        // Tab5からbestLapが直接送られてきた場合の反映（16bit折り返し漏れ＆物理下限ガード付き）
         if (typeof telem.bestLap === 'number' && telem.bestLap > 5) {
-          if (refBestData.totalTime === null || telem.bestLap < refBestData.totalTime) {
-            refBestData.totalTime = telem.bestLap;
-            document.getElementById('timeBest').textContent = formatLapTime(telem.bestLap);
+          const bestHint = refBestData.totalTime || lapState.lastLapTime || (courseConfig.length / 35.0);
+          const safeBest = unwrapAim16Sec(telem.bestLap, bestHint);
+          if (safeBest >= getMinPlausibleLapSec()) {
+            if (refBestData.totalTime === null || safeBest < refBestData.totalTime) {
+              refBestData.totalTime = safeBest;
+              document.getElementById('timeBest').textContent = formatLapTime(safeBest);
+            }
           }
         }
 
