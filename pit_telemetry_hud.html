@@ -84,6 +84,11 @@
       <span class="text-slate-600">|</span>
       <span id="statLatency" class="mono text-cyan-400 font-bold">--ms</span>
       <span class="text-slate-600">|</span>
+      <span id="rxStatsBadge" class="mono text-slate-400 font-bold" title="リアルタイム受信ビットレート・解像度・FPS">RX: IDLE</span>
+      <button id="rxAdviceBadge" class="hidden px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/40 mono text-[10px] font-extrabold transition-colors" title="クリックでおすすめ画質をスマホへ適用">
+        📡 診断中...
+      </button>
+      <span class="text-slate-600">|</span>
       <span id="recTimerBadge" class="mono text-slate-300">1080p READY</span>
     </div>
 
@@ -112,6 +117,9 @@
       </label>
       <button id="btnReviewMode" class="px-2 py-0.5 bg-[#161f33] hover:bg-slate-700 text-amber-300 text-[11px] font-bold rounded border border-amber-500/30">
         🎬 REVIEW
+      </button>
+      <button id="btnRemoteQuality" class="px-2 py-0.5 bg-cyan-900/70 hover:bg-cyan-800 text-cyan-200 text-[11px] font-extrabold rounded border border-cyan-400/50" title="スマホ送信画質をピットからリモート切替">
+        📺 720p 標準
       </button>
       <button id="btnFovMode" class="px-2 py-0.5 bg-[#161f33] hover:bg-slate-700 text-cyan-300 text-[11px] font-bold rounded border border-cyan-500/30" title="映像の表示比率切替">
         📐 FOV: FULL-WIDE
@@ -623,8 +631,46 @@
       </div>
     </div>
 
+    <!-- リモート画質切替 & 電波状況診断パネル -->
+    <div class="space-y-2 bg-slate-900/90 p-2.5 rounded border border-cyan-500/30">
+      <div class="flex items-center justify-between">
+        <span class="font-extrabold text-cyan-300">4. 📡 電波診断 & リモート画質切替</span>
+        <span id="drawerQualityCurrent" class="mono text-[10px] text-slate-300">720p 標準</span>
+      </div>
+      <div id="drawerNetDiag" class="text-[10px] mono bg-slate-950 p-2 rounded border border-white/10 space-y-1">
+        <div class="flex justify-between">
+          <span class="text-slate-400">実測帯域 / 解像度:</span>
+          <span id="diagRxDetail" class="text-slate-200 font-bold">待機中</span>
+        </div>
+        <div class="flex justify-between">
+          <span class="text-slate-400">パケットロス / 遅延:</span>
+          <span id="diagLossDetail" class="text-slate-200 font-bold">--% / --ms</span>
+        </div>
+        <div id="diagAdviceText" class="text-cyan-300 font-bold pt-1 border-t border-white/10">
+          車両接続後に電波状況を自動診断しておすすめ設定を表示します。
+        </div>
+      </div>
+      <button id="btnApplyRecommended" class="w-full py-1.5 bg-emerald-700 hover:bg-emerald-600 disabled:bg-slate-800 disabled:text-slate-500 text-white font-extrabold rounded shadow" disabled>
+        ✨ おすすめ画質をスマホへ適用
+      </button>
+      <div class="grid grid-cols-2 gap-1.5 pt-0.5">
+        <button data-quality-id="540p_low" class="btn-remote-preset py-1.5 px-1 bg-slate-950 hover:bg-slate-800 text-amber-300 border border-amber-500/40 rounded font-bold text-[11px]">
+          540p 弱電波(1.8M)
+        </button>
+        <button data-quality-id="720p_std" class="btn-remote-preset py-1.5 px-1 bg-slate-950 hover:bg-slate-800 text-cyan-300 border border-cyan-500/40 rounded font-bold text-[11px]">
+          720p 標準(3.5M)
+        </button>
+        <button data-quality-id="720p_hq" class="btn-remote-preset py-1.5 px-1 bg-slate-950 hover:bg-slate-800 text-emerald-300 border border-emerald-500/40 rounded font-bold text-[11px]">
+          720p 高画質(5M)
+        </button>
+        <button data-quality-id="1080p_hq" class="btn-remote-preset py-1.5 px-1 bg-slate-950 hover:bg-slate-800 text-rose-300 border border-rose-500/40 rounded font-bold text-[11px]">
+          1080p 高画質(6M)
+        </button>
+      </div>
+    </div>
+
     <div class="space-y-2 bg-slate-900/90 p-2.5 rounded border border-white/10">
-      <div class="font-extrabold text-slate-300">4. 🏎 机上テスト用シミュレーター</div>
+      <div class="font-extrabold text-slate-300">5. 🏎 机上テスト用シミュレーター</div>
       <label class="flex items-center gap-2 cursor-pointer">
         <input id="chkAutoSim" type="checkbox" class="rounded" />
         <span class="font-bold text-slate-200">AUTO DEMO WAVEFORM</span>
@@ -873,6 +919,20 @@
       }
       return rawSec;
     }
+
+    // セクタ切替フラッシュ＆ハイライト管理 (0=S1, 1=S2, 2=S3, 3=S4)
+    const sectorUiState = {
+      updateMs: [0, 0, 0, 0],
+      updateType: [0, 0, 0, 0] // -1=ベスト更新(緑), 1=遅れ(赤), 0=初回(シアン)
+    };
+
+    function getSectorVisualState(idx, nowMs) {
+      if (idx < 0 || idx >= courseConfig.secCount) return 0;
+      if (sectorUiState.updateMs[idx] > 0) {
+        const el = nowMs - sectorUiState.updateMs[idx];
+        if (el < 600)  return 3; // 確定フラッシュ (0〜0.6s)
+        if (el < 4000) return 2; // 確定ハイライト (0.6〜4.0s)
+      }
       if (lapState.currentLapNum > 0 && lapState.currentSector === (idx + 1)) {
         return 1; // 現在走行中（黄色文字）
       }
@@ -1147,6 +1207,14 @@
       lapState.lastCrossS3 = null;
       lapState.lastCrossPrevBest = null;
       lapState.lastCrossAwaitSoloUpdate = false;
+      sectorUiState.updateMs = [0, 0, 0, 0];
+      sectorUiState.updateType = [0, 0, 0, 0];
+      ['timeS1', 'timeS2', 'timeS3', 'timeS4', 'timeLast'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = "--'--.---";
+      });
+      ['badgeS1', 'badgeS2', 'badgeS3', 'badgeS4', 'badgeLast'].forEach(id => {
+        updateDeltaBadge(document.getElementById(id), null);
       });
       buildDefaultRefTable(c);
     }
@@ -1357,6 +1425,27 @@
     let peer = null;
     let dataConn = null;
     let liveStream = null;
+    let activeMediaCall = null;
+    let lastRxStatsBytes = 0;
+    let lastRxStatsTime = 0;
+    let lastRxPacketsRecv = 0;
+    let lastRxPacketsLost = 0;
+    let lastCompositeDrawMs = 0;
+
+    // スマホ送信機と共通の画質プリセット定義
+    const REMOTE_QUALITY_PRESETS = [
+      { id: '720p_std', shortLabel: '📺 720p 標準',   fullLabel: '720p 標準(3.5M)',   targetKbps: 3500 },
+      { id: '720p_hq',  shortLabel: '📺 720p 高画質', fullLabel: '720p 高画質(5M)',   targetKbps: 5000 },
+      { id: '1080p_hq', shortLabel: '📺 1080p 高画質',fullLabel: '1080p 高画質(6M)',  targetKbps: 6500 },
+      { id: '540p_low', shortLabel: '📺 540p 弱電波', fullLabel: '540p 弱電波(1.8M)', targetKbps: 1800 }
+    ];
+    let currentRemoteQualityId = '720p_std';
+    let recommendedQualityId = null;
+    let rxKbpsWindow = [];
+    let rxLossWindow = [];
+    let rxFpsWindow  = [];
+    let latestLatencyMs = 0;
+
     let isAutoSim = false; // 本番仕様：デフォルトOFF
     let isWideContain = true;
     let isReviewMode = false;
@@ -1396,6 +1485,10 @@
       isCanvasWsBlocked = true;
       clearReconnectTimer();
       isCarLinked = false;
+      if (activeMediaCall) {
+        try { activeMediaCall.close(); } catch (e) {}
+        activeMediaCall = null;
+      }
       if (dataConn) {
         try { dataConn.close(); } catch (e) {}
         dataConn = null;
@@ -1415,6 +1508,13 @@
       if (isWsSecurityError(event.reason)) {
         event.preventDefault();
         enterPreviewOfflineMode(event.reason && event.reason.message ? event.reason.message : String(event.reason));
+      }
+    });
+
+    window.addEventListener('error', (event) => {
+      if (isWsSecurityError(event.error || event.message)) {
+        event.preventDefault();
+        enterPreviewOfflineMode(event.message || String(event.error));
       }
     });
 
@@ -1484,6 +1584,9 @@
     const compositeCanvas = document.getElementById('compositeCanvas');
     const compCtx = compositeCanvas.getContext('2d');
     const btnFovMode = document.getElementById('btnFovMode');
+    const btnRemoteQuality = document.getElementById('btnRemoteQuality');
+    const rxAdviceBadge = document.getElementById('rxAdviceBadge');
+    const btnApplyRecommended = document.getElementById('btnApplyRecommended');
     const btnAutoRec = document.getElementById('btnAutoRec');
     const btnRec = document.getElementById('btnRec');
     const btnBurnMode = document.getElementById('btnBurnMode');
@@ -1535,6 +1638,74 @@
       btnFovMode.textContent = isWideContain ? '📐 FOV: FULL-WIDE' : '📐 FOV: ZOOM-FILL';
     });
 
+    // --- PC側からスマホ画質をリモート切替 & UI同期 ---
+    function getRemotePresetById(id) {
+      return REMOTE_QUALITY_PRESETS.find(p => p.id === id) || REMOTE_QUALITY_PRESETS[0];
+    }
+
+    function updateRemoteQualityUI(presetId) {
+      const preset = getRemotePresetById(presetId);
+      currentRemoteQualityId = preset.id;
+      if (btnRemoteQuality) {
+        btnRemoteQuality.textContent = preset.shortLabel;
+      }
+      const curEl = document.getElementById('drawerQualityCurrent');
+      if (curEl) curEl.textContent = preset.fullLabel;
+
+      document.querySelectorAll('.btn-remote-preset').forEach(btn => {
+        const active = btn.dataset.qualityId === preset.id;
+        btn.classList.toggle('ring-2', active);
+        btn.classList.toggle('ring-white', active);
+        btn.classList.toggle('bg-slate-800', active);
+        btn.classList.toggle('bg-slate-950', !active);
+      });
+    }
+
+    function sendQualityToCar(presetId) {
+      const preset = getRemotePresetById(presetId);
+      updateRemoteQualityUI(preset.id);
+      // 帯域履歴をリセットして切替後の実測を再評価
+      rxKbpsWindow = [];
+      rxLossWindow = [];
+      rxFpsWindow  = [];
+
+      if (dataConn && dataConn.open) {
+        try {
+          dataConn.send({ type: 'SET_QUALITY', presetId: preset.id, t: Date.now() });
+          if (btnRemoteQuality) {
+            btnRemoteQuality.textContent = `${preset.shortLabel} ⏳`;
+            setTimeout(() => updateRemoteQualityUI(currentRemoteQualityId), 1200);
+          }
+        } catch (e) {}
+      }
+    }
+
+    if (btnRemoteQuality) {
+      btnRemoteQuality.addEventListener('click', () => {
+        const curIdx = REMOTE_QUALITY_PRESETS.findIndex(p => p.id === currentRemoteQualityId);
+        const nextPreset = REMOTE_QUALITY_PRESETS[(curIdx + 1) % REMOTE_QUALITY_PRESETS.length];
+        sendQualityToCar(nextPreset.id);
+      });
+    }
+
+    document.querySelectorAll('.btn-remote-preset').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.qualityId) {
+          sendQualityToCar(btn.dataset.qualityId);
+        }
+      });
+    });
+
+    function applyRecommendedQuality() {
+      if (recommendedQualityId) {
+        sendQualityToCar(recommendedQualityId);
+      }
+    }
+    if (rxAdviceBadge) rxAdviceBadge.addEventListener('click', applyRecommendedQuality);
+    if (btnApplyRecommended) btnApplyRecommended.addEventListener('click', applyRecommendedQuality);
+
+    updateRemoteQualityUI(currentRemoteQualityId);
+
     function attachStreamToFullScreen(stream) {
       liveStream = stream;
       if (!isReviewMode) {
@@ -1543,6 +1714,226 @@
         simCanvas.style.opacity = '0';
         remoteVideo.play().catch(() => {});
       }
+    }
+
+    // Answer SDP でも H.264 優先＆高ビットレート上限（8Mbps）を許可してスマホ側のHQ設定を活かす
+    function optimizeAnswerSdp(sdp, maxKbps = 8000) {
+      if (!sdp) return sdp;
+      try {
+        const lines = sdp.split('\r\n');
+        const mVideoIdx = lines.findIndex(l => l.startsWith('m=video '));
+        if (mVideoIdx === -1) return sdp;
+
+        const h264Pts = [];
+        for (let i = mVideoIdx + 1; i < lines.length; i++) {
+          if (lines[i].startsWith('m=')) break;
+          const m = lines[i].match(/^a=rtpmap:(\d+)\s+H264\/90000/i);
+          if (m) h264Pts.push(m[1]);
+        }
+        if (h264Pts.length > 0) {
+          const parts = lines[mVideoIdx].split(' ');
+          const hdr = parts.slice(0, 3);
+          const pts = parts.slice(3);
+          lines[mVideoIdx] = [
+            ...hdr,
+            ...h264Pts.filter(p => pts.includes(p)),
+            ...pts.filter(p => !h264Pts.includes(p))
+          ].join(' ');
+        }
+
+        const out = [];
+        let inVideo = false;
+        let hasAs = false;
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          if (line.startsWith('m=video ')) {
+            inVideo = true;
+            hasAs = false;
+            out.push(line);
+            continue;
+          } else if (line.startsWith('m=')) {
+            inVideo = false;
+          }
+          if (inVideo) {
+            if (line.startsWith('b=AS:')) {
+              out.push(`b=AS:${maxKbps}`);
+              hasAs = true;
+              continue;
+            }
+            if (line.startsWith('c=IN ') && !hasAs) {
+              out.push(line);
+              out.push(`b=AS:${maxKbps}`);
+              hasAs = true;
+              continue;
+            }
+          }
+          out.push(line);
+        }
+        return out.join('\r\n');
+      } catch (e) {
+        return sdp;
+      }
+    }
+
+    // --- リアルタイム受信ビットレート・解像度・FPS・パケットロス計測 & おすすめ画質診断（2秒周期） ---
+    function evaluateNetworkRecommendation(avgKbps, avgLossPct, avgFps) {
+      const cur = getRemotePresetById(currentRemoteQualityId);
+      let recId = '720p_std';
+      let reason = '';
+      let severity = 'good'; // 'good' | 'upgrade' | 'warn'
+
+      // 1) パケットロス大 / 帯域低下 / コマ落ち → 540p 弱電波を強く推奨
+      if (avgLossPct >= 3.5 || avgKbps < 1100 || (avgFps > 0 && avgFps < 16)) {
+        recId = '540p_low';
+        severity = 'warn';
+        reason = `電波不安定（${avgKbps}kbps / ロス${avgLossPct.toFixed(1)}% / ${avgFps}fps）→ 540p 弱電波へ下げると途切れにくくなります`;
+      } else if (avgLossPct >= 1.8 || avgKbps < 2100 || (avgFps > 0 && avgFps < 23)) {
+        // 2) やや不安定 → 720p 標準へ落ち着かせる
+        recId = '720p_std';
+        severity = (cur.id === '720p_hq' || cur.id === '1080p_hq') ? 'warn' : 'good';
+        reason = `中程度の電波（${avgKbps}kbps / ロス${avgLossPct.toFixed(1)}%）→ 720p 標準(3.5M)が安定バランス`;
+      } else {
+        // 3) ロスが少なく良好な電波：現在の設定と実測余裕度からステップアップ提案
+        if (cur.id === '540p_low' && avgKbps >= 1350 && avgLossPct < 1.0) {
+          recId = '720p_std';
+          severity = 'upgrade';
+          reason = `電波良好（ロス${avgLossPct.toFixed(1)}%）→ 720p 標準(3.5M)へ画質アップ可能です`;
+        } else if (cur.id === '720p_std' && avgKbps >= 2700 && avgLossPct < 1.0 && avgFps >= 26) {
+          recId = '720p_hq';
+          severity = 'upgrade';
+          reason = `帯域に余裕あり（${avgKbps}kbps / ロス${avgLossPct.toFixed(1)}%）→ 720p 高画質(5M)をおすすめします`;
+        } else if (cur.id === '720p_hq' && avgKbps >= 4100 && avgLossPct < 0.8 && avgFps >= 27) {
+          recId = '1080p_hq';
+          severity = 'upgrade';
+          reason = `超良好な回線（${avgKbps}kbps / ロス${avgLossPct.toFixed(1)}%）→ 1080p 高画質(6M)が使えます`;
+        } else if (cur.id === '1080p_hq' && avgKbps < 3600) {
+          recId = '720p_hq';
+          severity = 'warn';
+          reason = `1080pに対して帯域不足（${avgKbps}kbps）→ 720p 高画質(5M)の方がブロックノイズが減ります`;
+        } else {
+          recId = cur.id;
+          severity = 'good';
+          reason = `現在の「${cur.fullLabel}」が電波状況に最適です（${avgKbps}kbps / ロス${avgLossPct.toFixed(1)}%）`;
+        }
+      }
+
+      recommendedQualityId = recId;
+      const recPreset = getRemotePresetById(recId);
+      const isDiff = (recId !== cur.id);
+
+      // ヘッダーのおすすめバッジ更新
+      if (rxAdviceBadge) {
+        rxAdviceBadge.classList.remove('hidden');
+        if (!isDiff) {
+          rxAdviceBadge.textContent = `◎ 最適`;
+          rxAdviceBadge.className = 'px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 mono text-[10px] font-extrabold';
+          rxAdviceBadge.title = reason;
+        } else if (severity === 'warn') {
+          rxAdviceBadge.textContent = `⚠ 推奨:${recPreset.shortLabel.replace('📺 ', '')}`;
+          rxAdviceBadge.className = 'px-1.5 py-0.5 rounded bg-rose-900/90 hover:bg-rose-700 text-white border border-rose-400 mono text-[10px] font-extrabold animate-pulse cursor-pointer';
+          rxAdviceBadge.title = `${reason}（クリックで即時適用）`;
+        } else {
+          rxAdviceBadge.textContent = `✨ 推奨:${recPreset.shortLabel.replace('📺 ', '')}`;
+          rxAdviceBadge.className = 'px-1.5 py-0.5 rounded bg-cyan-900/90 hover:bg-cyan-700 text-cyan-200 border border-cyan-400 mono text-[10px] font-extrabold cursor-pointer';
+          rxAdviceBadge.title = `${reason}（クリックで即時適用）`;
+        }
+      }
+
+      // ドロワー内の詳細診断更新
+      const adviceEl = document.getElementById('diagAdviceText');
+      if (adviceEl) {
+        adviceEl.textContent = reason;
+        adviceEl.className = severity === 'warn'
+          ? 'text-amber-300 font-bold pt-1 border-t border-white/10'
+          : (severity === 'upgrade'
+              ? 'text-cyan-300 font-bold pt-1 border-t border-white/10'
+              : 'text-emerald-400 font-bold pt-1 border-t border-white/10');
+      }
+      if (btnApplyRecommended) {
+        btnApplyRecommended.disabled = !isDiff || !(dataConn && dataConn.open);
+        btnApplyRecommended.textContent = isDiff
+          ? `✨ おすすめ「${recPreset.fullLabel}」へ切替`
+          : `✅ 現在「${cur.fullLabel}」が最適です`;
+      }
+    }
+
+    async function updateRealTimeRxStats() {
+      const badge = document.getElementById('rxStatsBadge');
+      if (!badge) return;
+      if (!activeMediaCall || !activeMediaCall.peerConnection || isReviewMode) {
+        badge.textContent = isReviewMode ? 'RX: REVIEW' : 'RX: IDLE';
+        badge.className = 'mono text-slate-400 font-bold';
+        if (rxAdviceBadge) rxAdviceBadge.classList.add('hidden');
+        if (btnApplyRecommended) btnApplyRecommended.disabled = true;
+        lastRxStatsBytes = 0;
+        lastRxStatsTime = 0;
+        lastRxPacketsRecv = 0;
+        lastRxPacketsLost = 0;
+        rxKbpsWindow = [];
+        rxLossWindow = [];
+        rxFpsWindow  = [];
+        return;
+      }
+      try {
+        const stats = await activeMediaCall.peerConnection.getStats();
+        let inbound = null;
+        stats.forEach(report => {
+          if (report.type === 'inbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
+            inbound = report;
+          }
+        });
+        if (!inbound) return;
+
+        const now = inbound.timestamp || performance.now();
+        const bytes = inbound.bytesReceived || 0;
+        const pktRecv = inbound.packetsReceived || 0;
+        const pktLost = inbound.packetsLost || 0;
+        const h = inbound.frameHeight || remoteVideo.videoHeight || 0;
+        const fps = inbound.framesPerSecond ? Math.round(inbound.framesPerSecond) : 0;
+
+        if (lastRxStatsTime > 0 && now > lastRxStatsTime && bytes >= lastRxStatsBytes) {
+          const kbps = Math.round(((bytes - lastRxStatsBytes) * 8) / (now - lastRxStatsTime));
+          const dRecv = Math.max(0, pktRecv - lastRxPacketsRecv);
+          const dLost = Math.max(0, pktLost - lastRxPacketsLost);
+          const lossPct = (dRecv + dLost > 0) ? (dLost / (dRecv + dLost)) * 100 : 0;
+          const resStr = h > 0 ? `${h}p/${fps}fps` : `${fps}fps`;
+
+          badge.textContent = `RX: ${kbps}kbps (${resStr})`;
+          if (kbps >= 2000 && lossPct < 1.5) {
+            badge.className = 'mono text-emerald-400 font-bold';
+          } else if (kbps >= 1000 && lossPct < 3.5) {
+            badge.className = 'mono text-amber-300 font-bold';
+          } else {
+            badge.className = 'mono text-rose-400 font-bold';
+          }
+
+          // ドロワー内の数値更新
+          const rxDet = document.getElementById('diagRxDetail');
+          if (rxDet) rxDet.textContent = `${kbps} kbps (${resStr})`;
+          const lossDet = document.getElementById('diagLossDetail');
+          if (lossDet) lossDet.textContent = `${lossPct.toFixed(1)}% / ${latestLatencyMs || '--'}ms`;
+
+          // 直近3回（約6秒間）の移動平均でブレを抑えておすすめ設定を診断
+          rxKbpsWindow.push(kbps);
+          rxLossWindow.push(lossPct);
+          if (fps > 0) rxFpsWindow.push(fps);
+          if (rxKbpsWindow.length > 3) rxKbpsWindow.shift();
+          if (rxLossWindow.length > 3) rxLossWindow.shift();
+          if (rxFpsWindow.length  > 3) rxFpsWindow.shift();
+
+          const avgKbps = Math.round(rxKbpsWindow.reduce((a, b) => a + b, 0) / rxKbpsWindow.length);
+          const avgLoss = rxLossWindow.reduce((a, b) => a + b, 0) / rxLossWindow.length;
+          const avgFps  = rxFpsWindow.length > 0
+            ? Math.round(rxFpsWindow.reduce((a, b) => a + b, 0) / rxFpsWindow.length)
+            : fps;
+
+          evaluateNetworkRecommendation(avgKbps, avgLoss, avgFps);
+        }
+        lastRxStatsBytes  = bytes;
+        lastRxStatsTime   = now;
+        lastRxPacketsRecv = pktRecv;
+        lastRxPacketsLost = pktLost;
+      } catch (e) {}
     }
 
     // --- スマホへピット接続＆録画状態を通知 (Tab5のALL OK / RECランプ用) ---
@@ -1591,6 +1982,10 @@
 
       clearReconnectTimer();
       isCarLinked = false;
+      if (activeMediaCall) {
+        try { activeMediaCall.close(); } catch (e) {}
+        activeMediaCall = null;
+      }
       if (dataConn) {
         try { dataConn.close(); } catch (e) {}
         dataConn = null;
@@ -1639,6 +2034,9 @@
 
         dataConn.on('data', (data) => {
           lastDataReceivedMs = Date.now();
+          if (data && data.q && data.q !== currentRemoteQualityId) {
+            updateRemoteQualityUI(data.q);
+          }
           if (data && typeof data.spd !== 'undefined' && !isReviewMode) {
             telem = { ...telem, ...data };
 
@@ -1661,6 +2059,7 @@
             }
             if (data.t) {
               const lat = Math.max(1, Date.now() - data.t);
+              latestLatencyMs = lat;
               document.getElementById('statLatency').textContent = `${lat}ms`;
             }
           }
@@ -1678,9 +2077,24 @@
       });
 
       peer.on('call', (call) => {
-        call.answer();
+        if (activeMediaCall && activeMediaCall !== call) {
+          try { activeMediaCall.close(); } catch (e) {}
+        }
+        activeMediaCall = call;
+        lastRxStatsBytes = 0;
+        lastRxStatsTime = 0;
+
+        call.answer(undefined, {
+          sdpTransform: (sdp) => optimizeAnswerSdp(sdp, 8000)
+        });
         call.on('stream', (stream) => {
           attachStreamToFullScreen(stream);
+        });
+        call.on('close', () => {
+          if (activeMediaCall === call) activeMediaCall = null;
+        });
+        call.on('error', () => {
+          if (activeMediaCall === call) activeMediaCall = null;
         });
       });
 
@@ -1722,6 +2136,9 @@
       }
     }, 1000);
 
+    // 2秒ごとにリアルタイム受信ビットレート・解像度・FPSを更新
+    setInterval(updateRealTimeRxStats, 2000);
+
     btnRec.addEventListener('click', () => {
       if (!isRecording) {
         startSessionRecording();
@@ -1761,8 +2178,8 @@
 
       try {
         mediaRecorder = selectedMime
-          ? new MediaRecorder(targetStream, { mimeType: selectedMime, videoBitsPerSecond: 8000000 })
-          : new MediaRecorder(targetStream);
+          ? new MediaRecorder(targetStream, { mimeType: selectedMime, videoBitsPerSecond: 12000000 })
+          : new MediaRecorder(targetStream, { videoBitsPerSecond: 12000000 });
       } catch (e) {
         mediaRecorder = new MediaRecorder(targetStream);
       }
@@ -1922,6 +2339,77 @@
             cornerTracker.enterMs = nowMs;
             cornerTracker.entryMax = peak;
             cornerTracker.apexMin = telem.spd;
+            cornerTracker.maxLatG = absLatG;
+            cornerTracker.exitSinceMs = null;
+          }
+        } else {
+          if (telem.spd < cornerTracker.apexMin) {
+            cornerTracker.apexMin = telem.spd;
+            cornerTracker.exitSinceMs = null;
+          }
+          if (absLatG > cornerTracker.maxLatG) cornerTracker.maxLatG = absLatG;
+
+          const acceleratingOut = (telem.brk < 5 && telem.thr >= 25 && telem.spd >= cornerTracker.apexMin + 5 && absLatG < 0.50);
+          const fastExit = (telem.brk < 5 && telem.spd >= cornerTracker.apexMin + 18);
+
+          if (acceleratingOut || fastExit) {
+            if (cornerTracker.exitSinceMs === null) cornerTracker.exitSinceMs = nowMs;
+            if (fastExit || (nowMs - cornerTracker.exitSinceMs >= 350)) {
+              const spdDrop = cornerTracker.entryMax - cornerTracker.apexMin;
+              if ((spdDrop >= 12 || cornerTracker.maxLatG >= 0.55) && cornerTracker.apexMin >= 18) {
+                cornerTracker.showEntry = Math.round(cornerTracker.entryMax);
+                cornerTracker.showMin = Math.round(cornerTracker.apexMin);
+                cornerTracker.showUntilMs = nowMs + 4500;
+                document.getElementById('cornerEntryMax').textContent = cornerTracker.showEntry;
+                document.getElementById('cornerApexMin').textContent = cornerTracker.showMin;
+              }
+              cornerTracker.state = 'IDLE';
+              cornerTracker.recentSpd = [{ t: nowMs, spd: telem.spd }];
+              cornerTracker.exitSinceMs = null;
+            }
+          } else {
+            cornerTracker.exitSinceMs = null;
+            if (nowMs - cornerTracker.enterMs > 18000) {
+              cornerTracker.state = 'IDLE';
+            }
+          }
+        }
+      }
+
+      const visible = !isReviewMode && !driveModeActive && (nowMs < cornerTracker.showUntilMs);
+      bannerEl.style.opacity = visible ? '1' : '0';
+    }
+
+    function recordSectorPass(secIdx, secTime, nowMs) {
+      if (secIdx < 0 || secIdx >= courseConfig.secCount) return;
+      const timeIds  = ['timeS1', 'timeS2', 'timeS3', 'timeS4'];
+      const badgeIds = ['badgeS1', 'badgeS2', 'badgeS3', 'badgeS4'];
+      const secKeys  = ['s1', 's2', 's3', 's4'];
+      const k = secKeys[secIdx];
+
+      const prevRef = refBestData[k];
+      const delta = (prevRef !== null && prevRef !== undefined) ? (secTime - prevRef) : null;
+
+      const timeEl = document.getElementById(timeIds[secIdx]);
+      if (timeEl) timeEl.textContent = formatLapTime(secTime);
+      updateDeltaBadge(document.getElementById(badgeIds[secIdx]), delta);
+
+      let uType = 0;
+      if (sessionBestSectors[k] === null || secTime < sessionBestSectors[k]) {
+        uType = (sessionBestSectors[k] === null) ? 0 : -1;
+        sessionBestSectors[k] = secTime;
+      } else {
+        uType = 1;
+      }
+
+      if (refBestData[k] === null || (!refBestData.isUserLog && secTime < refBestData[k])) {
+        refBestData[k] = secTime;
+      }
+
+      sectorUiState.updateMs[secIdx] = nowMs;
+      sectorUiState.updateType[secIdx] = uType;
+    }
+
     // ライン通過後に Solo 公式 lastLap が遅れて届いたときに LAST / 最終セクタ / BEST を後追い補正
     function applyLateOfficialLapCorrection(correctedLapSec, nowMs) {
       const minPlausible = getMinPlausibleLapSec();
@@ -2558,6 +3046,8 @@
     function renderBurnInCompositeFrame() {
       const CW = 1920, CH = 1080;
       const nowMs = performance.now();
+      compCtx.imageSmoothingEnabled = true;
+      compCtx.imageSmoothingQuality = 'high';
       compCtx.fillStyle = '#000000';
       compCtx.fillRect(0, 0, CW, CH);
 
@@ -3237,8 +3727,8 @@
         sCtx.lineTo(sw * 0.15, sh);
         sCtx.fill();
       }
-
-      if (isRecording && isBurnInMode) {
+      if (isRecording && isBurnInMode && (nowMs - lastCompositeDrawMs >= 32)) {
+        lastCompositeDrawMs = nowMs;
         renderBurnInCompositeFrame();
       }
     }
