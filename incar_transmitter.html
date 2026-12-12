@@ -670,6 +670,9 @@
         } else if (currentDeviceIndex === -1 && videoDevices.length > 0) {
           currentDeviceIndex = 0;
         }
+      } catch (e) {}
+    }
+
     async function startCamera(specificDeviceId = null, forceRenegotiate = false) {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         logMsg('カメラAPI未対応環境（HTTPS/実機ブラウザで有効）');
@@ -683,7 +686,6 @@
         const videoConstraints = {
           width: { ideal: preset.width },
           height: { ideal: preset.height },
-          aspectRatio: { ideal: 16 / 9 },
           frameRate: { ideal: preset.fps, max: preset.fps }
         };
 
@@ -691,6 +693,23 @@
           videoConstraints.deviceId = { exact: specificDeviceId };
         } else {
           videoConstraints.facingMode = { ideal: 'environment' };
+        }
+
+        try {
+          localStream = await navigator.mediaDevices.getUserMedia({
+            video: videoConstraints,
+            audio: false
+          });
+        } catch (firstErr) {
+          // 端末固有の制約エラー時は最小制約（背面カメラ優先）へ安全フォールバック
+          console.warn('Primary camera constraints failed, retrying fallback:', firstErr);
+          const fallbackConstraints = specificDeviceId
+            ? { deviceId: { ideal: specificDeviceId } }
+            : { facingMode: { ideal: 'environment' } };
+          localStream = await navigator.mediaDevices.getUserMedia({
+            video: fallbackConstraints,
+            audio: false
+          });
         }
 
         localStream = await navigator.mediaDevices.getUserMedia({
