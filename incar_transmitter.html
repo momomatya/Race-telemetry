@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>IN-CAR TELEMETRY TX</title>
+  <title>IN-CAR TELEMETRY TX (HQ)</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
   <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,800;1,700&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
@@ -22,15 +22,19 @@
 </head>
 <body class="h-screen w-screen flex flex-col justify-between select-none">
 
+  <!-- カメラプレビュー & オーバーレイHUD -->
   <div class="relative flex-1 bg-black overflow-hidden flex items-center justify-center">
     <video id="cameraPreview" class="w-full h-full object-contain" autoplay playsinline muted></video>
 
+    <!-- 上部ステータスバー -->
     <div class="absolute top-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 bg-slate-950/80 backdrop-blur-md border border-white/15 px-3 py-2 rounded">
       <div class="flex items-center gap-2">
         <span id="txDot" class="w-3 h-3 rounded-full bg-amber-400 animate-pulse"></span>
         <span id="txStatus" class="text-sm font-bold tracking-wider uppercase">STARTING...</span>
       </div>
-      <div class="flex items-center gap-1.5 text-xs mono">
+      <div class="flex flex-wrap items-center gap-1.5 text-xs mono">
+        <!-- リアルタイム送信ビットレート・解像度モニター（電波/画質の切り分け用） -->
+        <span id="netStatsBadge" class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-white/10">TX: -- kbps</span>
         <span id="gpsBadge" class="px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-white/10">GPS: INIT</span>
         <span id="lensBadge" class="px-2 py-0.5 rounded bg-cyan-950 text-cyan-300 border border-cyan-500/30">LENS: AUTO</span>
         <span id="bleBadge" class="px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-white/10">M5 BLE: OFF</span>
@@ -38,6 +42,7 @@
       </div>
     </div>
 
+    <!-- 下部テレメトリ表示 -->
     <div class="absolute bottom-3 left-3 right-3 bg-slate-950/85 backdrop-blur-md border border-white/10 p-2 rounded grid grid-cols-6 gap-1.5 text-center">
       <div>
         <div class="text-[10px] text-slate-400">SPEED</div>
@@ -66,14 +71,16 @@
     </div>
   </div>
 
+  <!-- コントロールパネル -->
   <div class="bg-slate-900 border-t border-white/15 p-3 space-y-2">
     <div class="flex items-center gap-1.5">
       <div class="flex items-center bg-slate-950 border border-white/15 rounded px-2 py-1.5 flex-1 min-w-0">
         <span class="text-xs text-slate-400 mr-1.5 font-bold">ROOM:</span>
         <input id="roomInput" type="text" value="ND-27" class="bg-transparent text-cyan-400 font-bold mono text-base w-full focus:outline-none uppercase" />
       </div>
-      <button id="btnQuality" class="px-2.5 py-2 bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-cyan-300 text-xs font-extrabold rounded border border-cyan-500/40 shadow shrink-0">
-        📺 720p
+      <!-- 画質プリセット切替（電波状況に合わせて3段階＋1080pをワンタップ切替） -->
+      <button id="btnQuality" class="px-2.5 py-2 bg-cyan-900 hover:bg-cyan-800 active:bg-cyan-700 text-cyan-200 text-xs font-extrabold rounded border border-cyan-400/50 shadow shrink-0">
+        📺 720p 標準(3.5M)
       </button>
       <button id="btnWideLens" class="px-2.5 py-2 bg-cyan-700 hover:bg-cyan-600 active:bg-cyan-800 text-white text-xs font-extrabold rounded border border-cyan-400/40 shadow shrink-0">
         📐 レンズ
@@ -91,10 +98,13 @@
         AUTO TX 起動中...
       </button>
     </div>
-    <div id="logBox" class="text-[11px] mono text-slate-400 truncate">自動配信＆BLE/PC自動再接続モード（本番仕様：DEMO OFF）</div>
+    <div id="logBox" class="text-[11px] mono text-slate-400 truncate">H.264優先＋ビットレート最適化モード（本番仕様：DEMO OFF）</div>
   </div>
 
   <script>
+    // =========================================================================
+    // 1. 定数・設定定義
+    // =========================================================================
     // BLE Nordic UART Service (Tab5 M5-38RACING-TELEM と共通)
     const NUS_SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
     const NUS_RX_CHAR_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
@@ -111,6 +121,63 @@
       }
     };
 
+    /**
+     * サーキットの電波状況に合わせて選べる画質プリセット
+     * - startKbps / minKbps / maxKbps: WebRTCの低ビットレート張り付きを防ぐための目標帯域
+     * - degradation: 'maintain-resolution' にすると電波が揺れてもモザイク解像度低下を抑え、
+     *                FPSを少し落として映像のシャープさを維持する
+     */
+    const QUALITY_PRESETS = [
+      {
+        id: '720p_std',
+        label: '📺 720p 標準(3.5M)',
+        width: 1280,
+        height: 720,
+        fps: 30,
+        minKbps: 1200,
+        startKbps: 2500,
+        maxKbps: 3500,
+        degradation: 'maintain-resolution',
+        btnClass: 'px-2.5 py-2 bg-cyan-900 hover:bg-cyan-800 active:bg-cyan-700 text-cyan-200 text-xs font-extrabold rounded border border-cyan-400/50 shadow shrink-0'
+      },
+      {
+        id: '720p_hq',
+        label: '📺 720p 高画質(5M)',
+        width: 1280,
+        height: 720,
+        fps: 30,
+        minKbps: 2000,
+        startKbps: 3500,
+        maxKbps: 5000,
+        degradation: 'maintain-resolution',
+        btnClass: 'px-2.5 py-2 bg-emerald-800 hover:bg-emerald-700 active:bg-emerald-900 text-emerald-100 text-xs font-extrabold rounded border border-emerald-400/50 shadow shrink-0'
+      },
+      {
+        id: '1080p_hq',
+        label: '📺 1080p 高画質(6M)',
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        minKbps: 2500,
+        startKbps: 4500,
+        maxKbps: 6500,
+        degradation: 'maintain-resolution',
+        btnClass: 'px-2.5 py-2 bg-rose-700 hover:bg-rose-600 active:bg-rose-800 text-white text-xs font-extrabold rounded border border-rose-400/50 shadow shrink-0'
+      },
+      {
+        id: '540p_low',
+        label: '📺 540p 弱電波(1.8M)',
+        width: 960,
+        height: 540,
+        fps: 30,
+        minKbps: 600,
+        startKbps: 1200,
+        maxKbps: 1800,
+        degradation: 'balanced',
+        btnClass: 'px-2.5 py-2 bg-amber-800 hover:bg-amber-700 active:bg-amber-900 text-amber-100 text-xs font-extrabold rounded border border-amber-400/50 shadow shrink-0'
+      }
+    ];
+
     const CIRCUIT_START_LINES = {
       fsw:       { name: 'FSW',       lat: 35.37222, lon: 138.92694, radiusM: 28, minLapSec: 85, lengthM: 4563 },
       motegi:    { name: 'MOTEGI',    lat: 36.53310, lon: 140.22665, radiusM: 28, minLapSec: 90, lengthM: 4801 },
@@ -122,20 +189,28 @@
       honjo:     { name: 'HONJO',     lat: 36.20390, lon: 139.13170, radiusM: 22, minLapSec: 36, lengthM: 1112 }
     };
 
-    // Tab5 数値コース番号(0..4)→文字列コード変換マップ
-    const idxMap = ['sodegaura', 'tsukuba', 'fsw', 'nikko', 'motegi', 'sugo', 'test'];
+    // Tab5 数値コース番号→文字列コード変換マップ（バグ修正済み）
+    const TAB5_TRK_INDEX_MAP = ['SODEGAURA', 'TC2000', 'FSW', 'NIKKO', 'MOTEGI', 'SUGO', 'TEST'];
 
+    // =========================================================================
+    // 2. アプリ状態変数
+    // =========================================================================
     let localStream = null;
     let videoDevices = [];
     let currentDeviceIndex = -1;
-    let is1080p = false;
+    let qualityIndex = 0; // デフォルト: 720p 標準(3.5M)
     let peer = null;
     let peerRetryTimer = null;
     let activeDataConns = [];
-    let isDemoMode = false; // 本番仕様：デフォルトOFF
+    let activeMediaCalls = new Map(); // peerId -> MediaConnection（二重コール防止・replaceTrack用）
+    let isDemoMode = false;
     let bleConnected = false;
     let hasSoloTimingStream = false;
     let demoPhase = 0;
+
+    // 送信統計（getStats）計算用
+    let lastStatsBytes = 0;
+    let lastStatsTime = 0;
 
     // BLE自動再接続 & Tab5ステータス送信ステート
     let bleDevice = null;
@@ -148,13 +223,253 @@
     let isBleConnecting = false;
     let isBleWriting = false;
 
-    // ピットPC接続＆録画状態（Tab5のALL OK / RECランプ用）
+    // ピットPC接続＆録画状態
     let pitRecordingState = false;
     let lastPitStatusRxMs = 0;
     let wakeLockObj = null;
     let isCanvasWsBlocked = false;
 
-    // Canvas プレビュー等のサンドボックスによる WebSocket 制限エラー判定
+    function getCurrentPreset() {
+      return QUALITY_PRESETS[qualityIndex];
+    }
+
+    // =========================================================================
+    // 3. WebRTC 高画質チューニング（SDP書き換え & Senderパラメータ最適化）
+    // =========================================================================
+
+    /**
+     * SDPを加工して以下を適用する：
+     * 1) iPhoneのハードウェアエンコーダが使われる H.264 コーデックを最優先にする
+     * 2) ビットレートヒント（b=AS / x-google-*-bitrate）を注入し、低画質張り付きを防ぐ
+     */
+    function optimizeVideoSdp(sdp, preset) {
+      if (!sdp) return sdp;
+      try {
+        const lines = sdp.split('\r\n');
+        const mVideoIdx = lines.findIndex(l => l.startsWith('m=video '));
+        if (mVideoIdx === -1) return sdp;
+
+        // 1. H.264 ペイロードタイプを収集し、m=video 行の先頭に移動
+        const h264Pts = [];
+        for (let i = mVideoIdx + 1; i < lines.length; i++) {
+          if (lines[i].startsWith('m=')) break;
+          const match = lines[i].match(/^a=rtpmap:(\d+)\s+H264\/90000/i);
+          if (match) h264Pts.push(match[1]);
+        }
+
+        if (h264Pts.length > 0) {
+          const mParts = lines[mVideoIdx].split(' ');
+          const header = mParts.slice(0, 3);
+          const payloads = mParts.slice(3);
+          const ordered = [
+            ...h264Pts.filter(pt => payloads.includes(pt)),
+            ...payloads.filter(pt => !h264Pts.includes(pt))
+          ];
+          lines[mVideoIdx] = [...header, ...ordered].join(' ');
+        }
+
+        // 2. ビデオセクションにビットレート上限 (b=AS) と fmtp ビットレートヒントを追加
+        const out = [];
+        let inVideo = false;
+        let hasBandWidthLine = false;
+
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+
+          if (line.startsWith('m=video ')) {
+            inVideo = true;
+            hasBandWidthLine = false;
+            out.push(line);
+            continue;
+          } else if (line.startsWith('m=')) {
+            inVideo = false;
+          }
+
+          if (inVideo) {
+            // 既存の b=AS 行があれば上書き
+            if (line.startsWith('b=AS:')) {
+              out.push(`b=AS:${preset.maxKbps}`);
+              hasBandWidthLine = true;
+              continue;
+            }
+            // c=IN 行の直後に b=AS を挿入（まだ無い場合）
+            if (line.startsWith('c=IN ') && !hasBandWidthLine) {
+              out.push(line);
+              out.push(`b=AS:${preset.maxKbps}`);
+              hasBandWidthLine = true;
+              continue;
+            }
+            // H.264 の a=fmtp 行にビットレートパラメータを付与
+            const fmtpMatch = line.match(/^a=fmtp:(\d+)\s+(.+)$/);
+            if (fmtpMatch && h264Pts.includes(fmtpMatch[1])) {
+              let params = fmtpMatch[2]
+                .replace(/;?x-google-(min|start|max)-bitrate=\d+/g, '');
+              params += `;x-google-min-bitrate=${preset.minKbps};x-google-start-bitrate=${preset.startKbps};x-google-max-bitrate=${preset.maxKbps}`;
+              out.push(`a=fmtp:${fmtpMatch[1]} ${params}`);
+              continue;
+            }
+          }
+
+          out.push(line);
+        }
+
+        return out.join('\r\n');
+      } catch (err) {
+        console.warn('SDP optimization skipped:', err);
+        return sdp;
+      }
+    }
+
+    /**
+     * RTCRtpSender に対して maxBitrate / maxFramerate / degradationPreference を適用
+     */
+    async function applySenderQualityParams(pc, preset) {
+      if (!pc || typeof pc.getSenders !== 'function') return;
+      try {
+        const videoSender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+        if (!videoSender || typeof videoSender.getParameters !== 'function') return;
+
+        const params = videoSender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0].maxBitrate = preset.maxKbps * 1000;
+        params.encodings[0].maxFramerate = preset.fps;
+        params.encodings[0].priority = 'high';
+        params.encodings[0].networkPriority = 'high';
+        params.degradationPreference = preset.degradation;
+
+        await videoSender.setParameters(params);
+      } catch (err) {
+        // 一部ブラウザで未対応プロパティがある場合は最小限のパラメータで再試行
+        try {
+          const videoSender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+          if (!videoSender) return;
+          const params = videoSender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+          params.encodings[0].maxBitrate = preset.maxKbps * 1000;
+          await videoSender.setParameters(params);
+        } catch (e) {}
+      }
+    }
+
+    /**
+     * ピットPCへの映像コールを安全に張る（既存コールがあれば閉じてから再接続）
+     */
+    function startOrUpdateMediaCall(targetPeerId) {
+      if (!localStream || !peer || peer.destroyed) return;
+      const preset = getCurrentPreset();
+
+      // 既に接続済みのMediaConnectionがあれば、可能なら replaceTrack でシームレス更新
+      const existingCall = activeMediaCalls.get(targetPeerId);
+      if (existingCall && existingCall.peerConnection) {
+        const pc = existingCall.peerConnection;
+        const state = pc.connectionState || pc.iceConnectionState;
+        if (state === 'connected' || state === 'completed') {
+          const newTrack = localStream.getVideoTracks()[0];
+          const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+          if (sender && newTrack && typeof sender.replaceTrack === 'function') {
+            sender.replaceTrack(newTrack)
+              .then(() => applySenderQualityParams(pc, preset))
+              .catch(() => {});
+            return;
+          }
+        }
+        try { existingCall.close(); } catch (e) {}
+        activeMediaCalls.delete(targetPeerId);
+      }
+
+      // 新規コール（SDP書き換えでH.264優先＆ビットレート上限指定）
+      const call = peer.call(targetPeerId, localStream, {
+        sdpTransform: (sdp) => optimizeVideoSdp(sdp, preset)
+      });
+      if (!call) return;
+
+      activeMediaCalls.set(targetPeerId, call);
+
+      const attachQuality = () => {
+        if (call.peerConnection) {
+          applySenderQualityParams(call.peerConnection, getCurrentPreset());
+        }
+      };
+
+      // 接続確立タイミングと少し遅れたタイミングの両方でパラメータを確実に反映
+      if (call.peerConnection) {
+        call.peerConnection.addEventListener('iceconnectionstatechange', () => {
+          const st = call.peerConnection.iceConnectionState;
+          if (st === 'connected' || st === 'completed') {
+            attachQuality();
+          }
+        });
+      }
+      setTimeout(attachQuality, 1500);
+      setTimeout(attachQuality, 4000);
+
+      call.on('close', () => {
+        if (activeMediaCalls.get(targetPeerId) === call) {
+          activeMediaCalls.delete(targetPeerId);
+        }
+      });
+      call.on('error', () => {
+        if (activeMediaCalls.get(targetPeerId) === call) {
+          activeMediaCalls.delete(targetPeerId);
+        }
+      });
+    }
+
+    /**
+     * 実際の送信ビットレート・解像度・FPSを2秒ごとに計測して画面に表示
+     */
+    async function updateRealTimeTxStats() {
+      const badge = document.getElementById('netStatsBadge');
+      const firstCall = activeMediaCalls.values().next().value;
+      if (!firstCall || !firstCall.peerConnection) {
+        badge.textContent = 'TX: IDLE';
+        badge.className = 'px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-white/10';
+        lastStatsBytes = 0;
+        lastStatsTime = 0;
+        return;
+      }
+
+      try {
+        const stats = await firstCall.peerConnection.getStats();
+        let outbound = null;
+        stats.forEach(report => {
+          if (report.type === 'outbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
+            outbound = report;
+          }
+        });
+
+        if (!outbound) return;
+
+        const now = outbound.timestamp || performance.now();
+        const bytes = outbound.bytesSent || 0;
+        const w = outbound.frameWidth || 0;
+        const h = outbound.frameHeight || 0;
+        const fps = outbound.framesPerSecond ? Math.round(outbound.framesPerSecond) : 0;
+
+        if (lastStatsTime > 0 && now > lastStatsTime && bytes >= lastStatsBytes) {
+          const kbps = Math.round(((bytes - lastStatsBytes) * 8) / (now - lastStatsTime));
+          const resStr = h > 0 ? `${h}p/${fps}fps` : `${fps}fps`;
+          badge.textContent = `TX: ${kbps}kbps (${resStr})`;
+
+          // 電波・帯域の健全性を色で可視化
+          if (kbps >= 2000) {
+            badge.className = 'px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/40 font-bold';
+          } else if (kbps >= 1000) {
+            badge.className = 'px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500/40 font-bold';
+          } else {
+            badge.className = 'px-2 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-500/40 font-bold';
+          }
+        }
+        lastStatsBytes = bytes;
+        lastStatsTime = now;
+      } catch (e) {}
+    }
+
+    // =========================================================================
+    // 4. プレビュー制限検知・ユーティリティ
+    // =========================================================================
     function isWsSecurityError(err) {
       if (!err) return false;
       const name = String(err.name || '');
@@ -182,6 +497,7 @@
         peer = null;
       }
       activeDataConns = [];
+      activeMediaCalls.clear();
       pitRecordingState = false;
       document.getElementById('txDot').className = 'w-3 h-3 rounded-full bg-amber-400';
       document.getElementById('txStatus').textContent = 'PREVIEW MODE';
@@ -230,7 +546,6 @@
       document.getElementById('logBox').textContent = msg;
     }
 
-    // 画面スリープ防止 (Wake Lock)
     async function requestWakeLock() {
       if (!('wakeLock' in navigator)) return;
       try {
@@ -267,6 +582,9 @@
       return undefined;
     }
 
+    // =========================================================================
+    // 5. GPS & カメラ制御
+    // =========================================================================
     function initPhoneGpsTracker() {
       if (!navigator.geolocation) return;
       navigator.geolocation.watchPosition(
@@ -355,10 +673,11 @@
         localStream.getTracks().forEach(t => t.stop());
       }
       try {
+        const preset = getCurrentPreset();
         const videoConstraints = {
-          width: { ideal: is1080p ? 1920 : 1280 },
-          height: { ideal: is1080p ? 1080 : 720 },
-          frameRate: { ideal: 30 }
+          width: { ideal: preset.width },
+          height: { ideal: preset.height },
+          frameRate: { ideal: preset.fps, max: preset.fps }
         };
 
         if (specificDeviceId) {
@@ -378,8 +697,13 @@
 
         const videoTrack = localStream.getVideoTracks()[0];
         if (videoTrack) {
+          // 車載など動きの激しい映像向けにエンコーダへヒントを与える
+          if ('contentHint' in videoTrack) {
+            videoTrack.contentHint = 'motion';
+          }
+
           const settings = videoTrack.getSettings ? videoTrack.getSettings() : {};
-          const resLabel = (settings.height) ? `${settings.height}p` : (is1080p ? '1080p' : '720p');
+          const resLabel = settings.height ? `${settings.height}p` : `${preset.height}p`;
           const label = videoTrack.label || `CAM #${currentDeviceIndex + 1}`;
           document.getElementById('lensBadge').textContent = `${resLabel} ${label.substring(0, 12)}`;
 
@@ -397,9 +721,10 @@
         videoEl.srcObject = localStream;
         await videoEl.play().catch(() => {});
 
+        // 接続中のピットPCへシームレスにトラック差し替え／更新
         activeDataConns.forEach(conn => {
-          if (conn.open && peer && !peer.destroyed) {
-            peer.call(conn.peer, localStream);
+          if (conn.open) {
+            startOrUpdateMediaCall(conn.peer);
           }
         });
 
@@ -410,18 +735,15 @@
       }
     }
 
+    // 画質プリセット切替ボタン
     const btnQuality = document.getElementById('btnQuality');
     btnQuality.addEventListener('click', async () => {
-      is1080p = !is1080p;
-      if (is1080p) {
-        btnQuality.textContent = '📺 1080p';
-        btnQuality.className = 'px-2.5 py-2 bg-rose-700 hover:bg-rose-600 active:bg-rose-800 text-white text-xs font-extrabold rounded border border-rose-400/50 shadow shrink-0';
-        logMsg('解像度を 1080p (Full HD) に切り替えました');
-      } else {
-        btnQuality.textContent = '📺 720p';
-        btnQuality.className = 'px-2.5 py-2 bg-slate-800 hover:bg-slate-700 active:bg-slate-600 text-cyan-300 text-xs font-extrabold rounded border border-cyan-500/40 shadow shrink-0';
-        logMsg('解像度を 720p (HD・安定) に切り替えました');
-      }
+      qualityIndex = (qualityIndex + 1) % QUALITY_PRESETS.length;
+      const preset = getCurrentPreset();
+      btnQuality.textContent = preset.label;
+      btnQuality.className = preset.btnClass;
+      logMsg(`画質切替: ${preset.width}x${preset.height} @${preset.fps}fps / 最大${preset.maxKbps}kbps (${preset.degradation})`);
+
       const curId = (currentDeviceIndex >= 0 && videoDevices[currentDeviceIndex])
         ? videoDevices[currentDeviceIndex].deviceId
         : null;
@@ -448,7 +770,9 @@
         : 'px-2.5 py-2 bg-slate-800 border border-white/10 text-slate-400 text-xs font-bold rounded shrink-0';
     });
 
-    // --- Tab5へのステータス返送 ("S:<pc>,<rec>\n") ---
+    // =========================================================================
+    // 6. BLE通信 (Tab5 / Solo2 DL)
+    // =========================================================================
     async function sendStatusToTab5() {
       if (!bleConnected || !bleRxChar || isBleWriting) return;
       const pcCount = activeDataConns.filter(c => c.open).length;
@@ -471,7 +795,6 @@
       }
     }
 
-    // Tab5 BLE JSON 受信＆スマホGPS補完（volts / amb / lb / wb / trk / セクタ・Δ 完全リレー対応）
     function onBleDataReceived(e) {
       const chunk = new TextDecoder().decode(e.target.value);
       bleRxBuffer += chunk;
@@ -486,14 +809,12 @@
                             (typeof d.distM === 'number' && typeof d.lapTime === 'number');
           hasSoloTimingStream = hasTiming;
 
-          // Soloタイミング受信中はGPS更新を待たず即座にバッジを切り替え
           if (hasTiming) {
             const gpsBadge = document.getElementById('gpsBadge');
             gpsBadge.textContent = trkCode === 'TEST' ? 'SOLO2: TEST' : 'GPS: SOLO2';
             gpsBadge.className = 'px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/40 font-bold';
           }
 
-          // TESTコース選択時は、計測開始前にスマホGPSが別サーキット距離を混ぜないようにする
           const usePhoneFallback = phoneGpsState.active && trkCode !== 'TEST';
 
           latestTelemetry = {
@@ -502,8 +823,8 @@
             gear:    (d.gear !== undefined) ? d.gear : 0,
             thr:     d.thr   ?? 0,
             brk:     d.brk   ?? 0,
-            gx:      d.gx    ?? 0, // 前後G (LON G)
-            gy:      d.gy    ?? 0, // 横G   (LAT G)
+            gx:      d.gx    ?? 0,
+            gy:      d.gy    ?? 0,
             steer:   d.steer ?? 0,
             wtemp:   d.wtemp ?? 85,
             fuel:    d.fuel  ?? 0,
@@ -575,7 +896,6 @@
         try { bleTxChar.removeEventListener('characteristicvaluechanged', onBleDataReceived); } catch (e) {}
         bleTxChar = null;
       }
-      // BLE切断時は勝手にDEMOに戻さず 0km/h 待機にする
       latestTelemetry.spd = 0;
       latestTelemetry.rpm = 0;
       if (bleAutoReconnect) {
@@ -659,7 +979,9 @@
       }
     });
 
-    // --- PeerJS 自動起動 & 自動再接続 ---
+    // =========================================================================
+    // 7. PeerJS 自動起動 & 自動再接続
+    // =========================================================================
     function schedulePeerRestart(delayMs = 3000) {
       if (isCanvasWsBlocked) return;
       if (peerRetryTimer) clearTimeout(peerRetryTimer);
@@ -691,6 +1013,7 @@
         peer = null;
       }
       activeDataConns = [];
+      activeMediaCalls.clear();
       pitRecordingState = false;
       updatePitCount();
 
@@ -714,7 +1037,7 @@
         document.getElementById('txStatus').textContent = 'ON AIR: ' + roomCode;
         document.getElementById('btnStartTx').textContent = 'ON AIR (TX再起動)';
         document.getElementById('btnStartTx').className = 'py-2.5 bg-cyan-600 hover:bg-cyan-500 text-white font-extrabold text-sm rounded tracking-wider shadow-lg';
-        logMsg(`📡 配信待機OK (ROOM: ${roomCode}) — PCを開けば自動接続します`);
+        logMsg(`📡 配信待機OK (ROOM: ${roomCode}) — H.264最適化有効`);
       });
 
       peer.on('disconnected', () => {
@@ -754,15 +1077,13 @@
         conn.on('open', () => {
           updatePitCount();
           sendStatusToTab5();
-          if (localStream && peer && !peer.destroyed) {
-            peer.call(conn.peer, localStream);
-          }
+          startOrUpdateMediaCall(conn.peer);
         });
 
         conn.on('data', (data) => {
           if (!data) return;
-          if (data.type === 'REQUEST_VIDEO' && localStream && peer && !peer.destroyed) {
-            peer.call(conn.peer, localStream);
+          if (data.type === 'REQUEST_VIDEO') {
+            startOrUpdateMediaCall(conn.peer);
           } else if (data.type === 'PIT_STATUS') {
             lastPitStatusRxMs = Date.now();
             const newRec = !!data.rec;
@@ -775,6 +1096,11 @@
 
         conn.on('close', () => {
           activeDataConns = activeDataConns.filter(c => c !== conn && c.open);
+          const oldCall = activeMediaCalls.get(conn.peer);
+          if (oldCall) {
+            try { oldCall.close(); } catch (e) {}
+            activeMediaCalls.delete(conn.peer);
+          }
           if (activeDataConns.length === 0) pitRecordingState = false;
           updatePitCount();
           sendStatusToTab5();
@@ -788,9 +1114,17 @@
         });
       });
 
+      // ピットPC側から着信した場合も高画質パラメータを適用
       peer.on('call', (call) => {
         if (localStream) {
-          call.answer(localStream);
+          const preset = getCurrentPreset();
+          call.answer(localStream, {
+            sdpTransform: (sdp) => optimizeVideoSdp(sdp, preset)
+          });
+          activeMediaCalls.set(call.peer, call);
+          setTimeout(() => {
+            if (call.peerConnection) applySenderQualityParams(call.peerConnection, getCurrentPreset());
+          }, 1500);
         }
       });
     }
@@ -816,7 +1150,9 @@
       }
     }
 
-    // 1秒ごとにTab5へピット接続・録画状態を返送（＆タイムアウト監視）
+    // =========================================================================
+    // 8. 定期ループ（ステータス返送 / 送信品質監視 / 25Hzテレメトリ）
+    // =========================================================================
     setInterval(() => {
       if (pitRecordingState && lastPitStatusRxMs > 0 && (Date.now() - lastPitStatusRxMs > 6000)) {
         pitRecordingState = false;
@@ -824,6 +1160,9 @@
       }
       sendStatusToTab5();
     }, 1000);
+
+    // 2秒ごとに実際の送信ビットレート＆解像度を更新
+    setInterval(updateRealTimeTxStats, 2000);
 
     // 25Hz テレメトリ送信ループ
     setInterval(() => {
@@ -850,7 +1189,6 @@
             lon: phoneGpsState.lon
           };
         } else {
-          // 本番待機：BLE未接続時は 0km/h（GPS走行中のみGPS車速）
           latestTelemetry = {
             ...latestTelemetry,
             spd: phoneGpsState.active ? Math.round(phoneGpsState.spdKmh || 0) : 0,
@@ -889,7 +1227,7 @@
       });
     }, 40);
 
-    // ページを開いたら自動でカメラ起動＋配信待機(START TX)まで完了させる
+    // 起動処理
     window.addEventListener('load', async () => {
       try {
         requestWakeLock();
