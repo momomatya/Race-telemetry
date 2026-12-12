@@ -121,9 +121,9 @@
       }
     };
 
-    // WebRTC SDP上の帯域上限はシームレス増速できるよう十分大きく(7.5Mbps)確保し、
+    // WebRTC SDP上の帯域上限はシームレス増速できるよう十分大きく(8.0Mbps)確保し、
     // 実際のビットレート上限は RTCRtpSender.setParameters(maxBitrate) でプリセットごとに制御する
-    const SDP_MAX_CEILING_KBPS = 7500;
+    const SDP_MAX_CEILING_KBPS = 8000;
 
     const QUALITY_PRESETS = [
       {
@@ -314,34 +314,54 @@
 
     async function applySenderQualityParams(pc, preset) {
       if (!pc || typeof pc.getSenders !== 'function') return;
-      try {
-        const videoSender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
-        if (!videoSender || typeof videoSender.getParameters !== 'function') return;
+      const videoSender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+      if (!videoSender || typeof videoSender.getParameters !== 'function') return;
 
+      // カメラの実解像度がプリセット目標より高い場合（例: 540p指定なのにカメラが720pを返した場合）
+      // scaleResolutionDownBy で WebRTC 送信解像度を確実に目標サイズへ合わせる
+      const trackSettings = (videoSender.track && typeof videoSender.track.getSettings === 'function')
+        ? videoSender.track.getSettings()
+        : {};
+      const actualH = trackSettings.height || preset.height;
+      const scaleDown = (actualH > preset.height * 1.05)
+        ? Math.max(1.0, Number((actualH / preset.height).toFixed(2)))
+        : 1.0;
+
+      const applyWithOptions = async (includeExtras) => {
         const params = videoSender.getParameters();
         if (!params.encodings || params.encodings.length === 0) {
           params.encodings = [{}];
         }
         params.encodings[0].maxBitrate = preset.maxKbps * 1000;
         params.encodings[0].maxFramerate = preset.fps;
-        params.encodings[0].priority = 'high';
-        params.encodings[0].networkPriority = 'high';
-        params.degradationPreference = preset.degradation;
-
+        params.encodings[0].scaleResolutionDownBy = scaleDown;
+        if (includeExtras) {
+          params.degradationPreference = preset.degradation;
+        }
         await videoSender.setParameters(params);
+      };
+
+      try {
+        await applyWithOptions(true);
       } catch (err) {
+        // degradationPreference 等が未対応なブラウザ向けフォールバック
         try {
-          const videoSender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
-          if (!videoSender) return;
-          const params = videoSender.getParameters();
-          if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-          params.encodings[0].maxBitrate = preset.maxKbps * 1000;
-          await videoSender.setParameters(params);
-        } catch (e) {}
+          await applyWithOptions(false);
+        } catch (e) {
+          try {
+            const params = videoSender.getParameters();
+            if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+            params.encodings[0].maxBitrate = preset.maxKbps * 1000;
+            await videoSender.setParameters(params);
+          } catch (e2) {}
+        }
       }
+
+      const effH = Math.round(actualH / scaleDown);
+      logMsg(`✅ 送信設定適用: 実カメラ${actualH}p → 送信${effH}p (x${scaleDown}) / 上限${preset.maxKbps}kbps`);
     }
 
-    function startOrUpdateMediaCall(targetPeerId) {
+    function startOrUpdateMediaCall(targetPeerId, forceRenegotiate = false) {
       if (!localStream || !peer || peer.destroyed) return;
       const preset = getCurrentPreset();
 
@@ -349,7 +369,8 @@
       if (existingCall && existingCall.peerConnection) {
         const pc = existingCall.peerConnection;
         const state = pc.connectionState || pc.iceConnectionState;
-        if (state === 'connected' || state === 'completed') {
+        // 解像度変更時（forceRenegotiate=true）は再接続して SDP の初期ビットレート推定をリセットする
+        if (!forceRenegotiate && (state === 'connected' || state === 'completed')) {
           const newTrack = localStream.getVideoTracks()[0];
           const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
           if (sender && newTrack && typeof sender.replaceTrack === 'function') {
@@ -423,15 +444,18 @@
 
         const now = outbound.timestamp || performance.now();
         const bytes = outbound.bytesSent || 0;
+        const w = outbound.frameWidth || 0;
         const h = outbound.frameHeight || 0;
         const fps = outbound.framesPerSecond ? Math.round(outbound.framesPerSecond) : 0;
+        const limitReason = outbound.qualityLimitationReason || 'none';
 
         if (lastStatsTime > 0 && now > lastStatsTime && bytes >= lastStatsBytes) {
           const kbps = Math.round(((bytes - lastStatsBytes) * 8) / (now - lastStatsTime));
-          const resStr = h > 0 ? `${h}p/${fps}fps` : `${fps}fps`;
-          badge.textContent = `TX: ${kbps}kbps (${resStr})`;
+          const resStr = (w > 0 && h > 0) ? `${w}x${h}@${fps}` : `${fps}fps`;
+          const limTag = (limitReason === 'bandwidth') ? ' [帯域制限]' : (limitReason === 'cpu' ? ' [CPU制限]' : '');
+          badge.textContent = `TX: ${kbps}kbps (${resStr})${limTag}`;
 
-          if (kbps >= 2000) {
+          if (kbps >= 2000 && limitReason === 'none') {
             badge.className = 'px-2 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/40 font-bold';
           } else if (kbps >= 1000) {
             badge.className = 'px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-500/40 font-bold';
@@ -646,10 +670,7 @@
         } else if (currentDeviceIndex === -1 && videoDevices.length > 0) {
           currentDeviceIndex = 0;
         }
-      } catch (e) {}
-    }
-
-    async function startCamera(specificDeviceId = null) {
+    async function startCamera(specificDeviceId = null, forceRenegotiate = false) {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         logMsg('カメラAPI未対応環境（HTTPS/実機ブラウザで有効）');
         return false;
@@ -662,6 +683,7 @@
         const videoConstraints = {
           width: { ideal: preset.width },
           height: { ideal: preset.height },
+          aspectRatio: { ideal: 16 / 9 },
           frameRate: { ideal: preset.fps, max: preset.fps }
         };
 
@@ -687,9 +709,11 @@
           }
 
           const settings = videoTrack.getSettings ? videoTrack.getSettings() : {};
-          const resLabel = settings.height ? `${settings.height}p` : `${preset.height}p`;
+          const resLabel = (settings.width && settings.height)
+            ? `${settings.width}x${settings.height}`
+            : `${preset.width}x${preset.height}`;
           const label = videoTrack.label || `CAM #${currentDeviceIndex + 1}`;
-          document.getElementById('lensBadge').textContent = `${resLabel} ${label.substring(0, 12)}`;
+          document.getElementById('lensBadge').textContent = `${resLabel} ${label.substring(0, 10)}`;
 
           if (videoTrack.getCapabilities) {
             const caps = videoTrack.getCapabilities();
@@ -705,10 +729,10 @@
         videoEl.srcObject = localStream;
         await videoEl.play().catch(() => {});
 
-        // 接続中のピットPCへシームレスにトラック差し替え／ビットレート更新
+        // 接続中のピットPCへトラック更新（解像度変更時はSDP再交渉して帯域推定をリセット）
         activeDataConns.forEach(conn => {
           if (conn.open) {
-            startOrUpdateMediaCall(conn.peer);
+            startOrUpdateMediaCall(conn.peer, forceRenegotiate);
           }
         });
 
@@ -758,7 +782,7 @@
         const curId = (currentDeviceIndex >= 0 && videoDevices[currentDeviceIndex])
           ? videoDevices[currentDeviceIndex].deviceId
           : null;
-        await startCamera(curId);
+        await startCamera(curId, true);
       } finally {
         isSwitchingQuality = false;
       }
